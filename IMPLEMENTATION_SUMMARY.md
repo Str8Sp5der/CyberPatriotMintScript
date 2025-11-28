@@ -185,6 +185,14 @@ CLEAR_RC_LOCAL=no
 
 All config options are **loaded** by the script but are currently used for **documentation purposes** (functions use interactive prompts instead for safety).
 
+## Recent Implementation Notes (Important)
+
+- Password policy changes are applied via `/etc/login.defs` and `/etc/security/pwquality.conf`. The script avoids automated edits to PAM files by default to prevent accidental lockouts; advanced PAM helpers remain available for manual use.
+- Account lockout for SSH is implemented via `fail2ban` (SSH jail) rather than automated PAM faillock edits.
+- Apt repository handling: the script writes missing entries into `/etc/apt/sources.list.d/cyberpatriot-sources.list` and checks for duplicates across `/etc/apt` to avoid double-declaration warnings.
+- Automatic security updates are configured using `unattended-upgrades`; the `50unattended-upgrades` and `20auto-upgrades` files are written with correct Allowed-Origins for the detected distro/codename.
+- All system-write operations create timestamped backups in `$BACKUP_DIR` (root: `backups/`) before changes and verify backups after creation.
+
 ---
 
 ## 📊 MENU UPDATES

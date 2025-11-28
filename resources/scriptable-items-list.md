@@ -19,30 +19,41 @@ apt-get autoclean -y
 
 ### Password Policy Configuration
 ```bash
-# Install cracklib first
-apt-get install libpam-cracklib libpam-pwquality -y
+# Install pwquality package (pwquality is recommended)
+apt-get update
+apt-get install -y libpam-pwquality
 
-# Edit /etc/login.defs
+# Configure general password policy (login.defs)
+# - PASS_MIN_LEN: minimum characters
+# - PASS_MAX_DAYS / PASS_MIN_DAYS / PASS_WARN_AGE: aging/warning
 sed -i 's/^PASS_MAX_DAYS.*/PASS_MAX_DAYS 90/' /etc/login.defs
 sed -i 's/^PASS_MIN_DAYS.*/PASS_MIN_DAYS 7/' /etc/login.defs
 sed -i 's/^PASS_WARN_AGE.*/PASS_WARN_AGE 14/' /etc/login.defs
-sed -i 's/^PASS_MIN_LEN.*/PASS_MIN_LEN 8/' /etc/login.defs
+grep -q "^PASS_MIN_LEN" /etc/login.defs || echo "PASS_MIN_LEN 12" >> /etc/login.defs
+sed -i 's/^PASS_MIN_LEN.*/PASS_MIN_LEN 12/' /etc/login.defs
 
-# Add if not exists
-grep -q "^FAILLOG_ENAB" /etc/login.defs || echo "FAILLOG_ENAB YES" >> /etc/login.defs
-grep -q "^LOG_UNKFAIL_ENAB" /etc/login.defs || echo "LOG_UNKFAIL_ENAB YES" >> /etc/login.defs
-grep -q "^SYSLOG_SU_ENAB" /etc/login.defs || echo "SYSLOG_SU_ENAB YES" >> /etc/login.defs
-grep -q "^SYSLOG_SG_ENAB" /etc/login.defs || echo "SYSLOG_SG_ENAB YES" >> /etc/login.defs
+# Configure pwquality (recommended location: /etc/security/pwquality.conf)
+# Example settings: adjust as needed for the competition
+cat > /etc/security/pwquality.conf <<'EOF'
+# Minimum acceptable size for the new password
+minlen = 12
+# Require at least one digit, one upper, one lower, one other
+ucredit = -1
+lcredit = -1
+dcredit = -1
+ocredit = -1
+# Number of characters in the new password that must not be present in the old
+difok = 3
+# Max repeated characters
+maxrepeat = 2
+EOF
 
-# PAM password complexity (add to end of file if not exists)
-grep -q "pam_pwquality.so" /etc/pam.d/common-password || \
-  echo "password requisite pam_pwquality.so retry=3 minlen=12 difok=3 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1 maxrepeat=2 reject_username" >> /etc/pam.d/common-password
+# Note: The script avoids editing PAM files by default. If you need to ensure
+# the system's PAM config references pam_pwquality, check it manually:
+grep -q "pam_pwquality.so" /etc/pam.d/common-password && echo "pwquality is referenced in PAM" || echo "pwquality NOT found in /etc/pam.d/common-password — add it manually if desired"
 
-# Remove nullok from common-auth
-sed -i 's/nullok//g' /etc/pam.d/common-auth
-
-# Add password history
-sed -i '/pam_unix.so/ s/$/ remember=5/' /etc/pam.d/common-password
+# Optional (advanced): if you intentionally want to add the pam_pwquality line
+# to PAM, do so manually after review. Automatic PAM edits can cause lockouts.
 ```
 
 ### Lock Root Account

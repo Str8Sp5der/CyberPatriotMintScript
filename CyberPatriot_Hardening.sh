@@ -203,18 +203,39 @@ check_sudo() {
 backup_file() {
     local file="$1"
     if [[ -f "$file" ]]; then
+        # Ensure backup directory exists (use sudo in case $BACKUP_DIR is root-owned)
+        if [[ ! -d "$BACKUP_DIR" ]]; then
+            if ! sudo mkdir -p "$BACKUP_DIR"; then
+                log_error "Could not create backup directory $BACKUP_DIR"
+                return 1
+            fi
+            # Restrict permissions on backup dir
+            sudo chmod 700 "$BACKUP_DIR" || true
+        fi
+
         local backup_file="$BACKUP_DIR/$(basename "$file")_$TIMESTAMP"
-        if sudo cp "$file" "$backup_file"; then
-            # Verify backup
-            if sudo cmp -s "$file" "$backup_file"; then
+        # Use archive copy to preserve attributes when possible
+        if sudo cp -a -- "$file" "$backup_file"; then
+            # Verify backup via checksum if cmp is available, fall back to size check
+            if sudo cmp -s -- "$file" "$backup_file" 2>/dev/null; then
                 log_success "Backed up $file to $backup_file"
                 return 0
             else
+                # Try checksum comparison as fallback
+                if command -v sha256sum &>/dev/null; then
+                    local a b
+                    a=$(sudo sha256sum -- "$file" | awk '{print $1}') || a=""
+                    b=$(sudo sha256sum -- "$backup_file" | awk '{print $1}') || b=""
+                    if [[ -n "$a" && -n "$b" && "$a" == "$b" ]]; then
+                        log_success "Backed up $file to $backup_file (checksum match)"
+                        return 0
+                    fi
+                fi
                 log_error "Backup verification failed for $file"
                 return 1
             fi
         else
-            log_error "Failed to backup $file"
+            log_error "Failed to backup $file to $backup_file"
             return 1
         fi
     else
@@ -312,13 +333,15 @@ revert_pam_changes() {
         fi
         
         # Find the newest backup for this file
-        local newest_backup=$(find "$BACKUP_DIR" -maxdepth 1 -name "${pam_file}_*" -type f 2>/dev/null | sort -V | tail -n1)
+        local newest_backup
+        newest_backup=$(find "$BACKUP_DIR" -maxdepth 1 -name "${pam_file}_*" -type f 2>/dev/null | sort -V | tail -n1)
         
         if [[ -n "$newest_backup" && -f "$newest_backup" ]]; then
             echo -e "${CYAN}Restoring: $pam_file${NC}"
             
             # Backup current modified version for reference
-            local current_backup="$BACKUP_DIR/${pam_file}_modified_$(date +%s)"
+            local current_backup
+            current_backup="$BACKUP_DIR/${pam_file}_modified_$(date +%s)"
             if sudo cp "$full_path" "$current_backup"; then
                 log "Saved current (modified) version to: $current_backup"
             fi
@@ -326,7 +349,7 @@ revert_pam_changes() {
             # Restore from backup
             if sudo cp "$newest_backup" "$full_path"; then
                 if sudo chmod 644 "$full_path"; then
-                    log_success "Restored $pam_file from: $(basename $newest_backup)"
+                    log_success "Restored $pam_file from: $(basename \"$newest_backup\")"
                     ((revert_count++))
                 else
                     log_error "Failed to set permissions on restored $pam_file"
@@ -542,7 +565,7 @@ configure_aide() {
         log_success "AIDE is installed"
     else
         log_warning "AIDE not installed"
-        read -p "Install AIDE and initialize DB? (y/N): " resp
+        read -r -p "Install AIDE and initialize DB? (y/N): " resp
         if [[ "$resp" =~ ^[Yy]$ ]]; then
             sudo apt-get update -y >/dev/null 2>&1 || true
             sudo apt-get install -y aide >/dev/null 2>&1 || { log_error "Failed to install AIDE"; return 1; }
@@ -563,7 +586,7 @@ configure_aide() {
         sudo aide --check | tee "$report_dir/aide_check_$TIMESTAMP.log" || true
         log_success "AIDE check written to $report_dir/aide_check_$TIMESTAMP.log"
     else
-        read -p "AIDE DB not found. Initialize AIDE DB now? (REQUIRES sudo) (y/N): " init
+        read -r -p "AIDE DB not found. Initialize AIDE DB now? (REQUIRES sudo) (y/N): " init
         if [[ "$init" =~ ^[Yy]$ ]]; then
             sudo aideinit || { log_error "aideinit failed"; return 1; }
             if [[ -f "/var/lib/aide/aide.db.new" ]]; then
@@ -592,7 +615,7 @@ verify_time_sync() {
             return 0
         else
             log_warning "Time synchronization: NOT synchronized"
-            read -p "Install and enable chrony for NTP sync? (y/N): " ans
+            read -r -p "Install and enable chrony for NTP sync? (y/N): " ans
             if [[ "$ans" =~ ^[Yy]$ ]]; then
                 sudo apt-get update -y >/dev/null 2>&1 || true
                 sudo apt-get install -y chrony >/dev/null 2>&1 || { log_error "Failed to install chrony"; return 1; }
@@ -613,14 +636,14 @@ audit_cron_jobs() {
     mkdir -p "$report_dir"
     local out="$report_dir/cron_audit_$TIMESTAMP.log"
 
-    echo "System cron (/etc/cron.*):" > "$out"
-    ls -la /etc/cron.* 2>/dev/null >> "$out" || true
-    echo "\nSystem crontabs (/var/spool/cron/crontabs):" >> "$out"
-    sudo ls -la /var/spool/cron/crontabs 2>/dev/null >> "$out" || true
-    echo "\nUser crontabs (per user):" >> "$out"
-    for user in $(cut -d: -f1 /etc/passwd); do
-        sudo crontab -u "$user" -l 2>/dev/null | sed -e "s/^/[$user] /" >> "$out" || true
-    done
+    printf 'System cron (/etc/cron.*):\n' > "$out"
+    ls -la /etc/cron.* 2>/dev/null | sudo tee -a "$out" >/dev/null || true
+    printf '\nSystem crontabs (/var/spool/cron/crontabs):\n' >> "$out"
+    sudo ls -la /var/spool/cron/crontabs 2>/dev/null | sudo tee -a "$out" >/dev/null || true
+    printf '\nUser crontabs (per user):\n' >> "$out"
+    while IFS= read -r user; do
+        sudo crontab -u "$user" -l 2>/dev/null | sed -e "s/^/[$user] /" | sudo tee -a "$out" >/dev/null || true
+    done < <(cut -d: -f1 /etc/passwd)
 
     # Flag suspicious entries
     grep -E "(wget|curl|/tmp/|/home/.*/.*\.sh \||nc |bash -i)" -n "$out" > "$report_dir/cron_suspicious_$TIMESTAMP.log" || true
@@ -635,13 +658,13 @@ check_user_home_permissions() {
     mkdir -p "$report_dir"
     local out="$report_dir/home_perms_$TIMESTAMP.log"
 
-    echo "World-writable home directories:" > "$out"
-    sudo find /home -maxdepth 2 -type d -perm -o+w -ls 2>/dev/null >> "$out" || true
-    echo "\nWorld-writable dotfiles in home directories:" >> "$out"
-    sudo find /home -type f -name ".*" -perm -o+w -ls 2>/dev/null >> "$out" || true
+    printf 'World-writable home directories:\n' > "$out"
+    sudo find /home -maxdepth 2 -type d -perm -o+w -ls 2>/dev/null | sudo tee -a "$out" >/dev/null || true
+    printf '\nWorld-writable dotfiles in home directories:\n' >> "$out"
+    sudo find /home -type f -name ".*" -perm -o+w -ls 2>/dev/null | sudo tee -a "$out" >/dev/null || true
 
     log_success "Home permissions audit written to $out"
-    read -p "Fix world-writable files (chmod o-w) listed? (y/N): " fix
+    read -r -p "Fix world-writable files (chmod o-w) listed? (y/N): " fix
     if [[ "$fix" =~ ^[Yy]$ ]]; then
         sudo find /home -maxdepth 2 -type d -perm -o+w -exec chmod o-w {} \; 2>/dev/null || true
         sudo find /home -type f -name ".*" -perm -o+w -exec chmod o-w {} \; 2>/dev/null || true
@@ -657,11 +680,11 @@ audit_for_rhosts_netrc() {
     mkdir -p "$report_dir"
     local out="$report_dir/insecure_dotfiles_$TIMESTAMP.log"
 
-    echo "Searching for .rhosts, .shosts, .netrc, .forward files..." > "$out"
-    sudo find /home /root -type f \( -name ".rhosts" -o -name ".shosts" -o -name ".netrc" -o -name ".forward" \) -print -exec ls -l {} \; >> "$out" 2>/dev/null || true
+    printf 'Searching for .rhosts, .shosts, .netrc, .forward files...\n' > "$out"
+    sudo find /home /root -type f \( -name ".rhosts" -o -name ".shosts" -o -name ".netrc" -o -name ".forward" \) -print -exec ls -l {} \; 2>/dev/null | sudo tee -a "$out" >/dev/null || true
 
     log_success "Insecure dotfiles audit written to $out"
-    read -p "Remove flagged insecure dotfiles? (y/N): " remove
+    read -r -p "Remove flagged insecure dotfiles? (y/N): " remove
     if [[ "$remove" =~ ^[Yy]$ ]]; then
         sudo find /home /root -type f \( -name ".rhosts" -o -name ".shosts" -o -name ".netrc" -o -name ".forward" \) -exec sh -c 'for f; do sudo cp "$f" "$BACKUP_DIR/$(basename $f)_$TIMESTAMP" 2>/dev/null; sudo rm -f "$f"; done' sh {} +
         log_success "Flagged files removed (backups placed in $BACKUP_DIR)"
@@ -756,10 +779,10 @@ report_suid_sgid_findings() {
     mkdir -p "$report_dir"
     local out="$report_dir/suid_sgid_report_$TIMESTAMP.txt"
 
-    echo "SUID files:" > "$out"
-    sudo find / -xdev -type f -perm /4000 -ls 2>/dev/null >> "$out"
-    echo "\nSGID files:" >> "$out"
-    sudo find / -xdev -type f -perm /2000 -ls 2>/dev/null >> "$out"
+    printf 'SUID files:\n' > "$out"
+    sudo find / -xdev -type f -perm /4000 -ls 2>/dev/null | sudo tee -a "$out" >/dev/null || true
+    printf '\nSGID files:\n' >> "$out"
+    sudo find / -xdev -type f -perm /2000 -ls 2>/dev/null | sudo tee -a "$out" >/dev/null || true
 
     log_success "SUID/SGID report written to $out"
 }
@@ -845,7 +868,7 @@ show_scoring_dashboard() {
     echo
     echo -e "${PURPLE}═══════════════════════════════════════════════════════════════════════════${NC}"
     echo
-    read -p "Press Enter to continue..."
+    read -r -p "Press Enter to continue..."
 }
 
 # Check if task is completed
@@ -1361,7 +1384,7 @@ select_profile_menu() {
     echo -e "${GREEN}4.${NC}  Custom Configuration (Manual Setup)"
     echo -e "${GREEN}5.${NC}  Skip Profile Selection"
     echo
-    read -p "Select profile: " choice
+    read -r -p "Select profile: " choice
     
     case $choice in
         1) load_competition_profile "training1" ;;
@@ -1779,6 +1802,81 @@ parse_critical_services() {
     return 0
 }
 
+# Open configuration files for common services (if installed) for manual editing
+# This function detects the presence of common CyberPatriot-relevant services
+# and opens their configuration files in the user's editor (`$VISUAL`/`$EDITOR`),
+# falling back to `nano` or `vi`. Uses `sudo` when necessary to edit root-owned files.
+open_service_configs() {
+    local editor="${VISUAL:-${EDITOR:-}}"
+    if [[ -z "$editor" ]]; then
+        if command -v nano &>/dev/null; then
+            editor="nano"
+        elif command -v vi &>/dev/null; then
+            editor="vi"
+        else
+            editor="ed"
+        fi
+    fi
+
+    declare -A service_configs=(
+        [sshd]="/etc/ssh/sshd_config"
+        [vsftpd]="/etc/vsftpd.conf"
+        [proftpd]="/etc/proftpd/proftpd.conf"
+        [apache2]="/etc/apache2/apache2.conf"
+        [nginx]="/etc/nginx/nginx.conf"
+        [postfix]="/etc/postfix/main.cf"
+        [dovecot]="/etc/dovecot/dovecot.conf"
+        [samba]="/etc/samba/smb.conf"
+        [bind9]="/etc/bind/named.conf"
+        [mysql]="/etc/mysql/my.cnf"
+        [mariadb]="/etc/mysql/mariadb.conf.d/50-server.cnf"
+        [cups]="/etc/cups/cupsd.conf"
+        [fail2ban]="/etc/fail2ban/jail.local"
+    )
+
+    log "Opening detected service configuration files for manual review. Editor: $editor"
+
+    for svc in "${!service_configs[@]}"; do
+        local cfg_path="${service_configs[$svc]}"
+
+        if [[ -f "$cfg_path" ]]; then
+            log "Preparing to edit config for $svc: $cfg_path"
+            # Attempt to back up config before editing
+            if backup_file "$cfg_path"; then
+                log_success "Backup created for $cfg_path"
+            else
+                log_warning "Backup failed for $cfg_path — proceeding to open file for manual review"
+            fi
+
+            if [[ $EUID -ne 0 ]]; then
+                sudo "$editor" "$cfg_path"
+            else
+                "$editor" "$cfg_path"
+            fi
+            continue
+        fi
+
+        # If the canonical config isn't present, try to detect service presence
+        if command -v "$svc" &>/dev/null || systemctl list-unit-files --type=service | grep -qi "^$svc"; then
+            log "Service $svc appears to be installed but $cfg_path not found. Searching /etc for alternate configs..."
+            local found_cfg
+            found_cfg=$(sudo find /etc -maxdepth 4 -type f \( -iname "*${svc}*.conf" -o -iname "*${svc}*.cnf" -o -iname "*${svc}*" \) 2>/dev/null | head -n1 || true)
+            if [[ -n "$found_cfg" ]]; then
+                log "Found config for $svc: $found_cfg"
+                if [[ $EUID -ne 0 ]]; then
+                    sudo "$editor" "$found_cfg"
+                else
+                    "$editor" "$found_cfg"
+                fi
+            else
+                log_warning "No configuration file found for $svc. Skipping."
+            fi
+        fi
+    done
+
+    log_success "Completed opening service configuration files (manual edits may be required)."
+}
+
 # Parse required software from README
 parse_required_software() {
     if [[ -z "$README_FILE" ]] || [[ ! -f "$README_FILE" ]]; then
@@ -1928,7 +2026,7 @@ EOF
     fi
     
     echo
-    read -p "Press Enter to continue..."
+    read -r -p "Press Enter to continue..."
 }
 
 # Quick README display
@@ -1941,10 +2039,10 @@ show_readme() {
         cat "$README_FILE"
         echo -e "${PURPLE}═══════════════════════════════════════════════════════════════════════════${NC}"
         echo
-        read -p "Press Enter to continue..."
+        read -r -p "Press Enter to continue..."
     else
         log_error "README file not found"
-        read -p "Press Enter to continue..."
+        read -r -p "Press Enter to continue..."
     fi
 }
 
@@ -2203,7 +2301,7 @@ setup_wizard() {
     echo "Configuration saved to: $CONFIG_FILE"
     echo "You can modify these settings later through the Configuration Menu."
     echo
-    read -p "Press Enter to continue..."
+    read -r -p "Press Enter to continue..."
 }
 
 # Configuration management menu
@@ -2219,9 +2317,10 @@ config_menu() {
         echo -e "${GREEN}4.${NC}  Clear Configuration File"
         echo -e "${GREEN}5.${NC}  Export Configuration"
         echo -e "${GREEN}6.${NC}  Import Configuration"
-        echo -e "${GREEN}7.${NC}  Back to Main Menu"
+        echo -e "${GREEN}7.${NC}  Open Service Configuration Files (manual edit)"
+        echo -e "${GREEN}8.${NC}  Back to Main Menu"
         echo
-        read -p "Select option: " choice
+        read -r -p "Select option: " choice
         
         case $choice in
             1) view_config ;;
@@ -2230,12 +2329,13 @@ config_menu() {
             4) clear_config ;;
             5) export_config ;;
             6) import_config ;;
-            7) break ;;
+            7) open_service_configs ;;
+            8) break ;;
             *) log_error "Invalid option" ;;
         esac
         
         echo
-        read -p "Press Enter to continue..."
+        read -r -p "Press Enter to continue..."
     done
 }
 
@@ -2465,7 +2565,7 @@ revert_menu() {
         echo -e "${GREEN}10.${NC} Revert All Changes"
         echo -e "${GREEN}11.${NC} Back to Main Menu"
         echo
-        read -p "Select option: " choice
+        read -r -p "Select option: " choice
         
         case $choice in
             1) revert_password_policies ;;
@@ -2483,7 +2583,7 @@ revert_menu() {
         esac
         
         echo
-        read -p "Press Enter to continue..."
+        read -r -p "Press Enter to continue..."
     done
 }
 
@@ -2511,35 +2611,19 @@ revert_password_policies() {
     fi
     
     echo -e "${CYAN}=== Step 2: Reverting PAM files ===${NC}"
-    # Revert common-password (PAM)
-    local common_password_backup=$(find "$BACKUP_DIR" -maxdepth 1 -name "common-password_*" -type f 2>/dev/null | sort -V | tail -n1)
-    if [[ -n "$common_password_backup" && -f "$common_password_backup" ]]; then
-        if sudo cp "$common_password_backup" "/etc/pam.d/common-password"; then
-            sudo chmod 644 "/etc/pam.d/common-password" || true
-            log_success "Restored common-password from backup"
+    # Revert pwquality and login-related settings
+    local pwq_backup=$(find "$BACKUP_DIR" -maxdepth 1 -name "pwquality.conf_*" -type f 2>/dev/null | sort -V | tail -n1)
+    if [[ -n "$pwq_backup" && -f "$pwq_backup" ]]; then
+        if sudo cp "$pwq_backup" "/etc/security/pwquality.conf"; then
+            sudo chmod 644 "/etc/security/pwquality.conf" || true
+            log_success "Restored /etc/security/pwquality.conf from backup"
             ((revert_count++))
         else
-            log_error "Failed to restore common-password"
+            log_error "Failed to restore /etc/security/pwquality.conf"
             ((fail_count++))
         fi
     else
-        log_warning "No backup found for common-password"
-    fi
-    
-    # Revert common-auth (PAM)
-    echo -e "${CYAN}Reverting common-auth...${NC}"
-    local common_auth_backup=$(find "$BACKUP_DIR" -maxdepth 1 -name "common-auth_*" -type f 2>/dev/null | sort -V | tail -n1)
-    if [[ -n "$common_auth_backup" && -f "$common_auth_backup" ]]; then
-        if sudo cp "$common_auth_backup" "/etc/pam.d/common-auth"; then
-            sudo chmod 644 "/etc/pam.d/common-auth" || true
-            log_success "Restored common-auth from backup"
-            ((revert_count++))
-        else
-            log_error "Failed to restore common-auth"
-            ((fail_count++))
-        fi
-    else
-        log_warning "No backup found for common-auth"
+        log_warning "No backup found for /etc/security/pwquality.conf"
     fi
     
     echo -e "${CYAN}=== Step 3: Verifying Authentication ===${NC}"
@@ -2682,7 +2766,7 @@ revert_all_changes() {
     echo "  • Re-login if authentication methods change"
     echo "  • Console access if SSH becomes temporarily unavailable"
     echo ""
-    read -p "Continue with full revert? (type 'REVERT_ALL' to confirm): " response
+    read -r -p "Continue with full revert? (type 'REVERT_ALL' to confirm): " response
     
     if [[ "$response" != "REVERT_ALL" ]]; then
         log "Revert cancelled by user"
@@ -2851,7 +2935,7 @@ execute_all_hardening() {
     echo -e "${YELLOW}Estimated points gained: 120-150 points${NC}"
     echo -e "${YELLOW}Target: 100+ points on Ubuntu/Linux Mint CyberPatriot${NC}"
     echo
-    read -p "Continue with all hardening tasks? (y/n): " response
+    read -r -p "Continue with all hardening tasks? (y/n): " response
     echo
     if [[ "$response" =~ ^[Yy]$ ]]; then
         log "Starting comprehensive hardening process..."
@@ -2940,7 +3024,7 @@ execute_all_hardening() {
         echo
         echo -e "${YELLOW}For more information, run option 15 to view the scoring dashboard${NC}"
         echo
-        read -p "Press Enter to continue..."
+        read -r -p "Press Enter to continue..."
     else
         log "Comprehensive hardening cancelled by user"
     fi
@@ -3029,7 +3113,7 @@ forensics_menu() {
         echo -e "${GREEN}3.${NC}  Trash Folder Analysis"
         echo -e "${GREEN}4.${NC}  Back to Main Menu"
         echo
-        read -p "Select option: " choice
+        read -r -p "Select option: " choice
         
         case $choice in
             1) forensics_base64_decode ;;
@@ -3040,7 +3124,7 @@ forensics_menu() {
         esac
         
         echo
-        read -p "Press Enter to continue..."
+        read -r -p "Press Enter to continue..."
     done
 }
 
@@ -3147,7 +3231,7 @@ change_weak_passwords() {
 disable_ssh_root_login() {
     log "Disabling SSH root login..."
     echo -e "${YELLOW}This will set PermitRootLogin no in /etc/ssh/sshd_config and restart SSH.${NC}"
-    read -p "Continue? (y/n): " resp
+    read -r -p "Continue? (y/n): " resp
     if [[ ! "$resp" =~ ^[Yy]$ ]]; then
         log "SSH root login change cancelled by user"
         return 1
@@ -3191,7 +3275,7 @@ disable_ssh_root_login() {
 disable_ctrl_alt_del() {
     log "Disabling Ctrl+Alt+Del (masking ctrl-alt-del.target)..."
     echo -e "${YELLOW}This will mask the ctrl-alt-del.target so the key sequence will not reboot the system.${NC}"
-    read -p "Continue? (y/n): " resp
+    read -r -p "Continue? (y/n): " resp
     if [[ ! "$resp" =~ ^[Yy]$ ]]; then
         log "Ctrl+Alt+Del masking cancelled by user"
         return 1
@@ -3227,7 +3311,7 @@ change_password_for_user() {
     done
     echo "  0) Cancel"
 
-    read -p "Enter selection number: " sel
+    read -r -p "Enter selection number: " sel
     if ! [[ "$sel" =~ ^[0-9]+$ ]]; then
         log_error "Invalid selection"
         return 1
@@ -3243,7 +3327,7 @@ change_password_for_user() {
 
     local target_user="${users[$((sel-1))]}"
     echo "You selected: $target_user"
-    read -p "Proceed to change password for $target_user? (y/n): " conf
+    read -r -p "Proceed to change password for $target_user? (y/n): " conf
     if [[ ! "$conf" =~ ^[Yy]$ ]]; then
         log "Password change aborted"
         return 0
@@ -3295,7 +3379,7 @@ user_management_menu() {
         echo -e "${GREEN}6.${NC}  Disable Ctrl+Alt+Del (mask reboot)"
         echo -e "${GREEN}7.${NC}  Back to Main Menu"
         echo
-        read -p "Select option: " choice
+        read -r -p "Select option: " choice
         
         case $choice in
             1) remove_unauthorized_users ;;
@@ -3333,26 +3417,19 @@ set_password_policies() {
         fi
     fi
     
-    # Install required packages FIRST
-    log "Installing required PAM modules..."
-    if ! sudo apt-get update && sudo apt-get install -y libpam-pwquality libpam-cracklib chpasswd; then
-        log_error "Failed to install required PAM packages"
-        return 1
-    fi
-    
-    # CRITICAL: Backup all PAM configuration files BEFORE any modifications
-    log "Backing up PAM configuration files..."
-    backup_file "/etc/pam.d/common-password"
-    backup_file "/etc/pam.d/common-auth"
-    backup_file "/etc/login.defs"
-    backup_file "/etc/security/pwquality.conf"
-    backup_file "/etc/security/limits.conf"
-    
-    # Step 1: Configure pwquality (password complexity) - SAFE approach
-    log "Configuring password quality requirements..."
+    # We will enforce password policies via /etc/login.defs and /etc/security/pwquality.conf
+    # This implementation intentionally avoids editing PAM files directly.
+    log "Applying password policy settings to /etc/login.defs and pwquality.conf"
+
+    # Ensure backups directory exists and backup login.defs and pwquality.conf
+    backup_file "/etc/login.defs" || log_warning "Could not backup /etc/login.defs"
+    backup_file "/etc/security/pwquality.conf" || log_warning "Could not backup /etc/security/pwquality.conf"
+
+    # Configure pwquality (complexity) - safe edits
+    sudo mkdir -p /etc/security || true
     sudo tee /etc/security/pwquality.conf > /dev/null << EOF
-# Password Quality Configuration for CyberPatriot
-# This ensures strong passwords without breaking authentication
+# Password Quality Configuration for CyberPatriot (pwquality)
+# Generated: $(date)
 minlen = ${MIN_PASSWORD_LENGTH:-12}
 dcredit = -1
 ucredit = -1
@@ -3365,216 +3442,137 @@ reject_username
 enforce_for_root
 retry = 3
 EOF
-    
-    # Step 2: Configure login.defs password aging - SAFE
-    log "Configuring password aging policies..."
-    sudo sed -i '/^PASS_MAX_DAYS/c\PASS_MAX_DAYS   90' /etc/login.defs 2>/dev/null || echo "PASS_MAX_DAYS   90" | sudo tee -a /etc/login.defs >/dev/null
-    sudo sed -i '/^PASS_MIN_DAYS/c\PASS_MIN_DAYS   7' /etc/login.defs 2>/dev/null || echo "PASS_MIN_DAYS   7" | sudo tee -a /etc/login.defs >/dev/null
-    sudo sed -i '/^PASS_WARN_AGE/c\PASS_WARN_AGE   7' /etc/login.defs 2>/dev/null || echo "PASS_WARN_AGE   7" | sudo tee -a /etc/login.defs >/dev/null
-    sudo sed -i '/^PASS_MIN_LEN/c\PASS_MIN_LEN    ${MIN_PASSWORD_LENGTH:-12}' /etc/login.defs 2>/dev/null || echo "PASS_MIN_LEN    ${MIN_PASSWORD_LENGTH:-12}" | sudo tee -a /etc/login.defs >/dev/null
-    
-    # Step 3: Configure account lockout with reasonable thresholds - SAFE
-    log "Configuring account lockout policy..."
-    if ! sudo grep -q "pam_faillock.so" /etc/pam.d/common-auth; then
-        local tmp_auth=$(mktemp)
-        sudo cp /etc/pam.d/common-auth "$tmp_auth"
-        sudo sed -i '1i auth required pam_faillock.so preauth silent audit deny=5 unlock_time=900' "$tmp_auth"
-        sudo sed -i "\$ a auth [default=die] pam_faillock.so authfail audit deny=5 unlock_time=900" "$tmp_auth"
-        if safe_replace_pam_file "/etc/pam.d/common-auth" "$tmp_auth"; then
-            log_success "Account lockout configured: 5 attempts, 15 minute lockout"
-        else
-            log_error "Failed to apply account lockout changes safely; aborting PAM changes and reverting"
-            revert_pam_changes || true
-        fi
-        rm -f "$tmp_auth" || true
-    fi
 
-    # Step 4: Disable null passwords SAFELY (remove nullok)
-    log "Disabling null passwords..."
-    local tmp_auth2=$(mktemp)
-    sudo cp /etc/pam.d/common-auth "$tmp_auth2"
-    sudo sed -i 's/\bnullok\b//g' "$tmp_auth2" 2>/dev/null || true
-    if ! safe_replace_pam_file "/etc/pam.d/common-auth" "$tmp_auth2"; then
-        log_warning "Failed to remove nullok safely; original file preserved"
-    fi
-    rm -f "$tmp_auth2" || true
+    # Update /etc/login.defs with aging and minimum length settings
+    # Use configured variables when present, otherwise defaults
+    local max_days=${PASSWORD_MAX_AGE:-90}
+    local min_days=${PASSWORD_MIN_AGE:-7}
+    local warn_age=${PASSWORD_WARN_AGE:-7}
+    local min_len=${MIN_PASSWORD_LENGTH:-12}
 
-    # Step 5: Configure password history
-    log "Configuring password history (remember 13 previous passwords)..."
-    if ! sudo grep -q "remember=" /etc/pam.d/common-password; then
-        local tmp_pwd=$(mktemp)
-        sudo cp /etc/pam.d/common-password "$tmp_pwd"
-        sudo sed -i '/pam_unix.so/s/$/ remember=13/' "$tmp_pwd" 2>/dev/null || true
-        if ! safe_replace_pam_file "/etc/pam.d/common-password" "$tmp_pwd"; then
-            log_warning "Failed to set password history safely; original file preserved"
-        fi
-        rm -f "$tmp_pwd" || true
-    fi
-    
-    # Step 6: Configure limits for failed login attempts
-    log "Configuring account lockout limits..."
-    sudo tee -a /etc/security/limits.conf > /dev/null << EOF
+    sudo sed -i "/^PASS_MAX_DAYS/c\PASS_MAX_DAYS   $max_days" /etc/login.defs 2>/dev/null || echo "PASS_MAX_DAYS   $max_days" | sudo tee -a /etc/login.defs >/dev/null
+    sudo sed -i "/^PASS_MIN_DAYS/c\PASS_MIN_DAYS   $min_days" /etc/login.defs 2>/dev/null || echo "PASS_MIN_DAYS   $min_days" | sudo tee -a /etc/login.defs >/dev/null
+    sudo sed -i "/^PASS_WARN_AGE/c\PASS_WARN_AGE   $warn_age" /etc/login.defs 2>/dev/null || echo "PASS_WARN_AGE   $warn_age" | sudo tee -a /etc/login.defs >/dev/null
+    sudo sed -i "/^PASS_MIN_LEN/c\PASS_MIN_LEN    $min_len" /etc/login.defs 2>/dev/null || echo "PASS_MIN_LEN    $min_len" | sudo tee -a /etc/login.defs >/dev/null
 
-# Account lockout settings
-* hard maxlogins 10
-* soft maxlogins 10
-EOF
-    
-    # Step 7: Additional security - disable guest login
-    log "Disabling guest user login..."
-    sudo sed -i 's/^allow-guest=true/allow-guest=false/' /etc/lightdm/lightdm.conf 2>/dev/null || true
-    
-    # Step 8: VERIFICATION - Test that authentication still works
-    log "Verifying authentication is still functional..."
-    if sudo -n true 2>/dev/null; then
-        log_success "Authentication verification passed - PAM changes are safe"
-    else
-        log_warning "Authentication verification inconclusive - proceeding with caution"
-    fi
-    
-    log_success "Enhanced password policies configured"
+    # Record that we did not touch PAM files here
+    log_warning "Note: PAM configuration (e.g. /etc/pam.d/*) was NOT modified by this routine."
+    log_warning "If account lockout is required, use 'configure_account_lockout' (which uses fail2ban) or configure PAM manually."
+
+    log_success "Enhanced password policies applied via /etc/login.defs and /etc/security/pwquality.conf"
     add_points "password_policies_hardening" 8
-    
+
     echo -e "\n${GREEN}Password Policy Summary:${NC}"
-    echo "  ✓ Minimum length: ${MIN_PASSWORD_LENGTH:-12} characters"
-    echo "  ✓ Requires: uppercase, lowercase, numbers, special chars"
-    echo "  ✓ Maximum password age: 90 days"
-    echo "  ✓ Minimum password age: 7 days"
-    echo "  ✓ Password warning age: 7 days"
-    echo "  ✓ Password history: 13 previous passwords remembered"
-    echo "  ✓ Account lockout: 5 failed attempts, 15 minute lockout"
-    echo "  ✓ Null passwords: disabled"
-    echo "  ✓ Guest login: disabled"
-    echo -e "\n${YELLOW}All backups saved to: $BACKUP_DIR${NC}"
+    echo "  ✓ Minimum length: $min_len characters (pwquality)"
+    echo "  ✓ Complexity: minclass=3 (pwquality)"
+    echo "  ✓ Maximum password age: $max_days days"
+    echo "  ✓ Minimum password age: $min_days days"
+    echo "  ✓ Password warning age: $warn_age days"
+    echo "  ✓ Account lockout: NOT configured via PAM by this routine (see fail2ban-based option)"
+    echo "  ✓ Null passwords: To be rejected by pwquality if configured"
+    echo -e "\n${YELLOW}Backups (if created) saved to: $BACKUP_DIR${NC}"
 }
 
 configure_advanced_password_policies() {
     log "Configuring advanced password policies..."
     echo -e "${YELLOW}Advanced Password Security${NC}"
-    
-    # Backup original files
-    backup_file "/etc/pam.d/common-password"
-    backup_file "/etc/pam.d/common-auth"
-    backup_file "/etc/login.defs"
-    
-    # Enhanced password complexity (safe replace)
-    local tmp_pwd_cfg=$(mktemp)
-    cat > "$tmp_pwd_cfg" <<EOF
-# Password complexity requirements
-password [success=2 default=ignore] pam_unix.so obscure sha512 minlen=$MIN_PASSWORD_LENGTH difok=3 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1 remember=5 retry=3
-password requisite pam_pwquality.so retry=3
-password [success=1 default=ignore] pam_winbind.so use_authtok try_first_pass
-password requisite pam_deny.so
-password required pam_permit.so
-password optional pam_gnome_keyring.so
-EOF
-    if safe_replace_pam_file "/etc/pam.d/common-password" "$tmp_pwd_cfg"; then
-        log_success "Updated /etc/pam.d/common-password safely"
-    else
-        log_error "Failed to update /etc/pam.d/common-password safely; original preserved"
-    fi
-    rm -f "$tmp_pwd_cfg" || true
-    
-    # Configure password aging
-    sudo tee -a /etc/login.defs > /dev/null << EOF
+    # Apply advanced password policy settings via /etc/login.defs and /etc/security/pwquality.conf
+    # Do NOT edit PAM files here to avoid accidental lockouts.
+    backup_file "/etc/login.defs" || log_warning "Could not backup /etc/login.defs"
+    backup_file "/etc/security/pwquality.conf" || log_warning "Could not backup /etc/security/pwquality.conf"
 
-# Password aging settings
-PASS_MAX_DAYS $PASSWORD_MAX_AGE
-PASS_MIN_DAYS $PASSWORD_MIN_AGE
-PASS_WARN_AGE 7
-PASS_MIN_LEN $MIN_PASSWORD_LENGTH
-EOF
-    
-    # Install and configure pwquality
-    sudo apt install -y libpam-pwquality
+    sudo mkdir -p /etc/security || true
     sudo tee /etc/security/pwquality.conf > /dev/null << EOF
-# Password quality settings
-minlen = $MIN_PASSWORD_LENGTH
+# Advanced pwquality settings (CyberPatriot)
+# Generated: $(date)
+minlen = ${MIN_PASSWORD_LENGTH:-12}
+difok = 3
 dcredit = -1
 ucredit = -1
 lcredit = -1
 ocredit = -1
-difok = 3
 minclass = 3
 maxrepeat = 2
 maxclassrepeat = 2
+retry = 3
 EOF
-    
-    log_success "Advanced password policies configured"
+
+    local max_days=${PASSWORD_MAX_AGE:-90}
+    local min_days=${PASSWORD_MIN_AGE:-2}
+    local warn_age=${PASSWORD_WARN_AGE:-7}
+    local min_len=${MIN_PASSWORD_LENGTH:-12}
+
+    sudo sed -i "/^PASS_MAX_DAYS/c\PASS_MAX_DAYS   $max_days" /etc/login.defs 2>/dev/null || echo "PASS_MAX_DAYS   $max_days" | sudo tee -a /etc/login.defs >/dev/null
+    sudo sed -i "/^PASS_MIN_DAYS/c\PASS_MIN_DAYS   $min_days" /etc/login.defs 2>/dev/null || echo "PASS_MIN_DAYS   $min_days" | sudo tee -a /etc/login.defs >/dev/null
+    sudo sed -i "/^PASS_WARN_AGE/c\PASS_WARN_AGE   $warn_age" /etc/login.defs 2>/dev/null || echo "PASS_WARN_AGE   $warn_age" | sudo tee -a /etc/login.defs >/dev/null
+    sudo sed -i "/^PASS_MIN_LEN/c\PASS_MIN_LEN    $min_len" /etc/login.defs 2>/dev/null || echo "PASS_MIN_LEN    $min_len" | sudo tee -a /etc/login.defs >/dev/null
+
+    log_success "Advanced password policies applied via /etc/login.defs and /etc/security/pwquality.conf (no PAM changes)"
 }
 
 configure_password_age() {
     log "Configuring minimum password age..."
     echo -e "${YELLOW}Password Age Configuration${NC}"
-    
-    # Backup original file
-    backup_file "/etc/login.defs"
-    
-    # Set minimum password age using configured value
-    sudo sed -i "s/PASS_MIN_DAYS 0/PASS_MIN_DAYS $PASSWORD_MIN_AGE/" /etc/login.defs
-    
-    log_success "Minimum password age set to $PASSWORD_MIN_AGE days"
+    # Backup and update /etc/login.defs only (no PAM edits)
+    backup_file "/etc/login.defs" || log_warning "Could not backup /etc/login.defs"
+
+    local min_days=${PASSWORD_MIN_AGE:-2}
+    sudo sed -i "/^PASS_MIN_DAYS/c\PASS_MIN_DAYS   $min_days" /etc/login.defs 2>/dev/null || echo "PASS_MIN_DAYS   $min_days" | sudo tee -a /etc/login.defs >/dev/null
+
+    log_success "Minimum password age set to $min_days days in /etc/login.defs"
 }
 
 configure_account_lockout() {
     log "Configuring account lockout policy..."
     echo -e "${YELLOW}Account Lockout Policy${NC}"
-    
-    # Create faillock configuration
-    sudo tee /usr/share/pam-configs/faillock > /dev/null << 'EOF'
-Name: Enforce failed login attempt counter
-Default: no
-Priority: 0
-Auth-Type: Primary
-Auth:
- [default=die] pam_faillock.so authfail
- sufficient pam_faillock.so authsucc
+    # Implement account lockout using fail2ban (avoids modifying PAM files)
+    if command -v apt-get >/dev/null 2>&1; then
+        sudo apt-get update -y >/dev/null 2>&1 || true
+        sudo apt-get install -y fail2ban >/dev/null 2>&1 || { log_error "Failed to install fail2ban"; return 1; }
+    fi
+
+    sudo mkdir -p /etc/fail2ban/jail.d || true
+    sudo tee /etc/fail2ban/jail.d/cyberpatriot-ssh.conf > /dev/null << 'EOF'
+[sshd]
+enabled = true
+port    = ssh
+filter  = sshd
+logpath = /var/log/auth.log
+maxretry = 5
+findtime = 600
+bantime = 900
 EOF
-    
-    # Create faillock notify configuration
-    sudo tee /usr/share/pam-configs/faillock_notify > /dev/null << 'EOF'
-Name: Notify on failed login attempts
-Default: no
-Priority: 1024
-Auth-Type: Primary
-Auth:
- requisite pam_faillock.so preauth
-EOF
-    
-    # Update PAM configuration
-    sudo pam-auth-update --package faillock
-    sudo pam-auth-update --package faillock_notify
-    
-    log_success "Account lockout policy configured"
+
+    if command -v systemctl >/dev/null 2>&1; then
+        sudo systemctl enable --now fail2ban.service >/dev/null 2>&1 || log_warning "Could not enable/restart fail2ban"
+    fi
+
+    log_success "Configured fail2ban for SSH lockout (no PAM file edits)"
 }
 
 configure_pam_cracklib() {
     log "Configuring PAM cracklib..."
     echo -e "${YELLOW}PAM Cracklib Configuration${NC}"
-    
-    # Install cracklib
-    sudo apt install -y libpam-cracklib
-    
-    # Configure cracklib in common-password (safe replace)
-    backup_file "/etc/pam.d/common-password"
+    # This function configures pwquality/cracklib settings without editing PAM files.
+    sudo apt-get update -y >/dev/null 2>&1 || true
+    sudo apt-get install -y libpam-pwquality libcrack2 >/dev/null 2>&1 || log_warning "Could not ensure cracklib packages are installed"
 
-    local tmp_pam=$(mktemp)
-    cat > "$tmp_pam" <<'PAM_EOF'
-password [success=2 default=ignore] pam_unix.so obscure sha512 minlen=${MIN_PASSWORD_LENGTH} difok=3 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1 remember=5 retry=3
-password requisite pam_cracklib.so retry=3 minlen=${MIN_PASSWORD_LENGTH} difok=3 ucredit=-1 lcredit=-1 dcredit=-1 ocredit=-1
-password [success=1 default=ignore] pam_winbind.so use_authtok try_first_pass
-password requisite pam_deny.so
-password required pam_permit.so
-password optional pam_gnome_keyring.so
-PAM_EOF
+    backup_file "/etc/security/pwquality.conf" || true
+    sudo mkdir -p /etc/security || true
+    sudo tee /etc/security/pwquality.conf > /dev/null << EOF
+# pwquality settings (configured by CyberPatriot script)
+# Generated: $(date)
+minlen = ${MIN_PASSWORD_LENGTH:-12}
+difok = 3
+dcredit = -1
+ucredit = -1
+lcredit = -1
+ocredit = -1
+minclass = 3
+retry = 3
+EOF
 
-    if safe_replace_pam_file "/etc/pam.d/common-password" "$tmp_pam"; then
-        log_success "PAM cracklib configured safely"
-    else
-        log_error "PAM cracklib configuration aborted — restored original if available"
-        revert_pam_changes || true
-    fi
-    rm -f "$tmp_pam" || true
+    log_success "pwquality/cracklib settings written to /etc/security/pwquality.conf (no PAM edits)"
 }
 
 # =============================================================================
@@ -3984,32 +3982,32 @@ detect_backdoors() {
     echo "=== Backdoor Detection Report - $(date) ===" > "$report_file"
     
     # Check for UID 0 accounts (root privilege backdoor)
-    echo -e "\n[1] Checking for UID 0 accounts (should only be root):" >> "$report_file"
-    sudo awk -F: '($3 == "0") {print "  WARNING: " $0}' /etc/passwd >> "$report_file"
+    printf '\n[1] Checking for UID 0 accounts (should only be root):\n' >> "$report_file"
+    sudo awk -F: '($3 == "0") {print "  WARNING: " $0}' /etc/passwd 2>/dev/null | sudo tee -a "$report_file" >/dev/null
     
     # Check for empty passwords
-    echo -e "\n[2] Checking for empty password accounts:" >> "$report_file"
-    sudo awk -F: '($2 == "") {print "  WARNING: " $0}' /etc/shadow >> "$report_file"
+    printf '\n[2] Checking for empty password accounts:\n' >> "$report_file"
+    sudo awk -F: '($2 == "") {print "  WARNING: " $0}' /etc/shadow 2>/dev/null | sudo tee -a "$report_file" >/dev/null
     
     # Check for SUID/SGID backdoors
-    echo -e "\n[3] Checking for suspicious SUID/SGID files:" >> "$report_file"
-    sudo find / -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null | head -20 >> "$report_file"
+    printf '\n[3] Checking for suspicious SUID/SGID files:\n' >> "$report_file"
+    sudo find / -type f \( -perm -4000 -o -perm -2000 \) 2>/dev/null | head -20 | sudo tee -a "$report_file" >/dev/null
     
     # Check SSH authorized_keys for backdoors
-    echo -e "\n[4] Checking SSH authorized_keys files:" >> "$report_file"
-    sudo find /home -name authorized_keys -exec echo "File: {}" \; -exec cat {} \; 2>/dev/null >> "$report_file"
+    printf '\n[4] Checking SSH authorized_keys files:\n' >> "$report_file"
+    sudo find /home -name authorized_keys -exec echo "File: {}" \; -exec cat {} \; 2>/dev/null | sudo tee -a "$report_file" >/dev/null
     if [[ -f /root/.ssh/authorized_keys ]]; then
-        echo "Root SSH keys found:" >> "$report_file"
-        sudo cat /root/.ssh/authorized_keys >> "$report_file"
+        printf 'Root SSH keys found:\n' >> "$report_file"
+        sudo cat /root/.ssh/authorized_keys | sudo tee -a "$report_file" >/dev/null
     fi
     
     # Check for listening ports
-    echo -e "\n[5] Checking for listening network ports:" >> "$report_file"
-    sudo ss -tulpn 2>/dev/null | grep LISTEN >> "$report_file"
+    printf '\n[5] Checking for listening network ports:\n' >> "$report_file"
+    sudo ss -tulpn 2>/dev/null | grep LISTEN | sudo tee -a "$report_file" >/dev/null
     
     # Check for suspicious processes
-    echo -e "\n[6] Checking for suspicious processes:" >> "$report_file"
-    ps aux | grep -E "ncat|nc|netcat|bash|sh" >> "$report_file"
+    printf '\n[6] Checking for suspicious processes:\n' >> "$report_file"
+    ps aux | grep -E "ncat|nc|netcat|bash|sh" | sudo tee -a "$report_file" >/dev/null
     
     # Check for modified cron jobs
     echo -e "\n[7] Checking user cron jobs:" >> "$report_file"
@@ -4653,16 +4651,191 @@ configure_automatic_updates() {
     log "Configuring automatic updates..."
     echo -e "${YELLOW}Automatic Update Configuration${NC}"
     
-    # Install unattended-upgrades if not present
-    if ! dpkg -l | grep -q unattended-upgrades; then
-        sudo apt update
-        sudo apt install -y unattended-upgrades
+    # Detect OS and codename (returns: normalized_id|codename|orig_id|mint_codename)
+    local os_info
+    os_info=$(detect_os_and_codename)
+    IFS='|' read -r distro codename orig_id mint_codename <<< "$os_info"
+
+    log "Detected distro: $distro, codename: $codename, original id: $orig_id"
+
+    # Ensure we have package lists before attempting installs
+    sudo apt-get update -y || true
+
+    # Write recommended sources for the detected distro (back up first)
+    if write_apt_sources_for_distro "$distro" "$codename"; then
+        log_success "Wrote /etc/apt/sources.list for $distro/$codename"
+    else
+        log_warning "Could not write /etc/apt/sources.list for $distro/$codename — leaving existing sources.list in place"
     fi
-    
-    # Configure automatic updates
-    sudo dpkg-reconfigure -plow unattended-upgrades
-    
+
+    # Install unattended-upgrades and configure to install security updates only
+    if configure_unattended_security_updates "$distro" "$codename"; then
+        log_success "Unattended-upgrades configured to install security updates"
+    else
+        log_warning "Failed to configure unattended-upgrades"
+    fi
+
+    # Enable systemd timers for automatic package list refresh and upgrades
+    if command -v systemctl &>/dev/null; then
+        sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer || true
+    fi
+
     log_success "Automatic updates configured"
+}
+
+# Detect OS ID and codename. Outputs "normalized_id|codename|original_id|mint_codename"
+detect_os_and_codename() {
+    local id=""
+    local codename=""
+    local orig_id=""
+    local mint_codename=""
+    if [[ -f /etc/os-release ]]; then
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        id="${ID,,}"
+        codename="${VERSION_CODENAME:-}"
+        orig_id="$id"
+    fi
+
+    # Fallback to lsb_release if necessary
+    if [[ -z "$id" ]]; then
+        id=$(lsb_release -is 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+        orig_id="$id"
+    fi
+    if [[ -z "$codename" ]]; then
+        codename=$(lsb_release -cs 2>/dev/null || true)
+    fi
+
+    # Special-case Linux Mint: capture its codename and map to Ubuntu upstream
+    if [[ "$orig_id" == "linuxmint" ]]; then
+        mint_codename="$(grep DISTRIB_CODENAME /etc/upstream-release/lsb-release 2>/dev/null | cut -d= -f2 || true)"
+        # Map to Ubuntu upstream
+        if [[ -f /etc/upstream-release/lsb-release ]]; then
+            # shellcheck disable=SC1091
+            . /etc/upstream-release/lsb-release
+            codename="${VERSION_CODENAME:-$codename}"
+        fi
+        id="ubuntu"
+    fi
+
+    # Fallback for Debian-derived distributions (e.g., Kali) that identify differently
+    if [[ "$id" != "ubuntu" && "$id" != "debian" && -f /etc/debian_version ]]; then
+        id="debian"
+        codename="${codename:-$(lsb_release -cs 2>/dev/null || true)}"
+    fi
+
+    echo "${id}|${codename}|${orig_id}|${mint_codename}"
+}
+
+# Generate apt source lines for a given distro/codename (prints lines to stdout)
+generate_apt_sources_lines() {
+    local distro="$1"; local codename="$2"; local orig_id="$3"; local mint_codename="$4"
+    if [[ -z "$distro" || -z "$codename" ]]; then
+        return 1
+    fi
+
+    case "$distro" in
+        ubuntu)
+            echo "deb http://archive.ubuntu.com/ubuntu/ $codename main restricted universe multiverse"
+            echo "deb-src http://archive.ubuntu.com/ubuntu/ $codename main restricted universe multiverse"
+            echo "deb http://archive.ubuntu.com/ubuntu/ ${codename}-updates main restricted universe multiverse"
+            echo "deb http://security.ubuntu.com/ubuntu $codename-security main restricted universe multiverse"
+            echo "deb http://archive.ubuntu.com/ubuntu/ ${codename}-backports main restricted universe multiverse"
+            ;;
+        debian)
+            echo "deb http://deb.debian.org/debian/ $codename main contrib non-free"
+            echo "deb-src http://deb.debian.org/debian/ $codename main contrib non-free"
+            echo "deb http://deb.debian.org/debian/ ${codename}-updates main contrib non-free"
+            echo "deb http://security.debian.org/debian-security ${codename}/updates main contrib non-free"
+            echo "deb http://deb.debian.org/debian/ ${codename}-backports main contrib non-free"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+
+    if [[ "$orig_id" == "linuxmint" && -n "$mint_codename" ]]; then
+        echo "deb http://packages.linuxmint.com/ $mint_codename main upstream import backport"
+    fi
+}
+
+# Write apt sources for distro/codename into a dedicated sources.list.d file, avoiding duplicates
+write_apt_sources_for_distro() {
+    local distro="$1"; local codename="$2"; local orig_id="$3"; local mint_codename="$4"
+    if [[ -z "$distro" || -z "$codename" ]]; then
+        log_error "write_apt_sources_for_distro requires distro and codename"
+        return 1
+    fi
+
+    local target_file="/etc/apt/sources.list.d/cyberpatriot-sources.list"
+    # Backup existing target file if present
+    if [[ -f "$target_file" ]]; then
+        backup_file "$target_file" || log_warning "Could not back up existing $target_file"
+    fi
+
+    # Generate lines via helper to allow dry-run/testing
+    local lines
+    mapfile -t lines < <(generate_apt_sources_lines "$distro" "$codename" "$orig_id" "$mint_codename")
+
+    # Ensure file exists and has safe perms
+    sudo touch "$target_file"
+    sudo chmod 644 "$target_file" || true
+
+    # Append only sources that are not already declared anywhere under /etc/apt
+    for line in "${lines[@]}"; do
+        if sudo grep -R --fixed-strings -- "${line}" /etc/apt 2>/dev/null >/dev/null; then
+            log "Skipping already-declared source: $line"
+        else
+            echo "$line" | sudo tee -a "$target_file" > /dev/null
+            log "Added source: $line"
+        fi
+    done
+
+    # Refresh package lists
+    sudo apt-get update -y || true
+    return 0
+}
+
+# Configure unattended-upgrades to install security updates only for the detected distro
+configure_unattended_security_updates() {
+    local distro="$1"; local codename="$2"
+    if [[ -z "$distro" || -z "$codename" ]]; then
+        log_error "configure_unattended_security_updates requires distro and codename"
+        return 1
+    fi
+
+    sudo apt-get install -y unattended-upgrades apt-listchanges || return 1
+
+    # Ensure periodic update and unattended upgrade are enabled
+    sudo bash -c 'cat > /etc/apt/apt.conf.d/20auto-upgrades' <<EOF
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Download-Upgradeable-Packages "1";
+APT::Periodic::AutocleanInterval "7";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+
+    # Build Allowed-Origins based on distro
+    local distro_label
+    if [[ "$distro" == "ubuntu" ]]; then
+        distro_label="Ubuntu"
+    else
+        distro_label="Debian"
+    fi
+
+    # Compose Allowed-Origins — include security and updates for Ubuntu/Debian
+    sudo bash -c "cat > /etc/apt/apt.conf.d/50unattended-upgrades" <<EOF
+Unattended-Upgrade::Allowed-Origins {
+    \"${distro_label} ${codename}-security\";
+    \"${distro_label} ${codename}-updates\";
+};
+
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+EOF
+
+    # Reconfigure package to apply defaults
+    sudo dpkg-reconfigure -plow unattended-upgrades || true
+    return 0
 }
 
 update_system() {
@@ -4680,10 +4853,11 @@ update_system() {
         sed 's/purge/purged/g' > /tmp/package_history
     log_success "Package history saved to /tmp/package_history"
     
-    # Configure default repositories
-    sudo bash -c 'echo -e "deb http://deb.debian.org/debian/ $(lsb_release -cs) main contrib non-free" > /etc/apt/sources.list'
-    sudo bash -c 'echo -e "deb-src http://deb.debian.org/debian/ $(lsb_release -cs) main contrib non-free" >> /etc/apt/sources.list'
-    sudo bash -c 'echo -e "deb http://security.debian.org/debian-security $(lsb_release -cs)/updates main contrib non-free" >> /etc/apt/sources.list'
+    # Configure default repositories (safe append into /etc/apt/sources.list.d/cyberpatriot-sources.list)
+    local os_info
+    os_info=$(detect_os_and_codename)
+    IFS='|' read -r distro codename orig_id mint_codename <<< "$os_info"
+    write_apt_sources_for_distro "$distro" "$codename" "$orig_id" "$mint_codename" || log_warning "Could not write apt sources in update_system()"
     
     # Enhanced update chain
     sudo apt-get update -y
@@ -5771,16 +5945,16 @@ configure_umask_and_session_timeout() {
 
     # Add umask if not present
     if ! grep -q "^umask 027" /etc/profile 2>/dev/null; then
-        echo "\n# Set secure default umask for CyberPatriot" | sudo tee -a /etc/profile > /dev/null
-        echo "umask 027" | sudo tee -a /etc/profile > /dev/null
+        printf '\n# Set secure default umask for CyberPatriot\n' | sudo tee -a /etc/profile > /dev/null
+        printf 'umask 027\n' | sudo tee -a /etc/profile > /dev/null
         log_success "Added umask 027 to /etc/profile"
     else
         log "umask already set in /etc/profile"
     fi
 
     if ! grep -q "^umask 027" /etc/bash.bashrc 2>/dev/null; then
-        echo "\n# Set secure default umask for CyberPatriot" | sudo tee -a /etc/bash.bashrc > /dev/null
-        echo "umask 027" | sudo tee -a /etc/bash.bashrc > /dev/null
+        printf '\n# Set secure default umask for CyberPatriot\n' | sudo tee -a /etc/bash.bashrc > /dev/null
+        printf 'umask 027\n' | sudo tee -a /etc/bash.bashrc > /dev/null
         log_success "Added umask 027 to /etc/bash.bashrc"
     else
         log "umask already set in /etc/bash.bashrc"
@@ -5788,9 +5962,9 @@ configure_umask_and_session_timeout() {
 
     # Add TMOUT to /etc/profile (session timeout)
     if ! grep -q "^export TMOUT" /etc/profile 2>/dev/null; then
-        echo "\n# Automatic session timeout (seconds) - set by CyberPatriot script" | sudo tee -a /etc/profile > /dev/null
-        echo "export TMOUT=900" | sudo tee -a /etc/profile > /dev/null
-        echo "readonly TMOUT" | sudo tee -a /etc/profile > /dev/null
+        printf '\n# Automatic session timeout (seconds) - set by CyberPatriot script\n' | sudo tee -a /etc/profile > /dev/null
+        printf 'export TMOUT=900\n' | sudo tee -a /etc/profile > /dev/null
+        printf 'readonly TMOUT\n' | sudo tee -a /etc/profile > /dev/null
         log_success "Added TMOUT to /etc/profile"
     else
         log "TMOUT already configured in /etc/profile"

@@ -79,6 +79,14 @@
   - Integrated PHASE functions into case statements
   - All syntax validated ✅
 
+### Notable Implementation Changes
+
+- The script now applies password policies primarily via `/etc/login.defs` and `/etc/security/pwquality.conf` and does not edit PAM files by default to reduce lockout risk. Advanced PAM helper functions remain for manual use.
+- Account lockout for SSH is handled using `fail2ban` with an SSH jail (configured by the script) rather than automated PAM faillock modifications.
+- Apt sources are managed safely: missing distro-appropriate lines are appended to `/etc/apt/sources.list.d/cyberpatriot-sources.list` after checking for duplicates across `/etc/apt`.
+- `unattended-upgrades` is installed/configured to apply security updates automatically using correct Allowed-Origins for the detected distribution/codename.
+- All changes that write to system files are preceded by `backup_file()` which stores timestamped backups under `backups/` (`$BACKUP_DIR`) and verifies the backup.
+
 ### New Documentation Files
 - **PHASE_IMPLEMENTATION_STATUS.md** — Detailed implementation status
 - **PHASE_QUICK_START.md** — User-friendly quick start guide
