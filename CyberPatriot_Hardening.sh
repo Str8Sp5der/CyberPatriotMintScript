@@ -1,4 +1,5 @@
 #!/bin/bash
+# Requires: bash >= 4 (uses associative arrays, shopt, mapfile)
 
 # =============================================================================
 # CyberPatriot Linux Mint Hardening Master Script
@@ -28,9 +29,19 @@ CONFIG_FILE="$SCRIPT_DIR/config.conf"  # Canonical config file (prefer config.co
 REVERT_DIR="$SCRIPT_DIR/reverts"
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 
+# Ensure backup, revert and profile directories and log file exist early
+mkdir -p "$BACKUP_DIR" "$REVERT_DIR" 2>/dev/null || true
+touch "$LOG_FILE" 2>/dev/null || true
+
 # Strict mode to catch issues early. Do NOT include set -e without understanding interactive prompts
 set -o pipefail
-set -u
+# Avoid `set -u` (nounset) in an interactive/large script that references many optional config variables,
+# which can cause the script to abort on unset variables; handle unset variables explicitly where needed.
+# set -u
+
+# Enable safe globbing behavior so empty glob expansions do not produce literal patterns
+# (helps when searching paths that may not exist).
+shopt -s nullglob 2>/dev/null || true
 
 # Scoring System Variables
 SCORE_FILE="$SCRIPT_DIR/current_score.txt"
@@ -63,6 +74,7 @@ PROFILES_DIR="$SCRIPT_DIR/competition_profiles"
 # Keep only a single authoritative `TASK_POINTS` array near the configuration section.
 
 # Configuration variables (will be loaded from config file)
+# Initialize with safe defaults to avoid undefined variable errors when config is missing
 UNAUTHORIZED_USERS=""
 NON_ADMIN_USERS=""
 REQUIRED_GROUPS=""
@@ -70,12 +82,39 @@ PROHIBITED_SOFTWARE=""
 PROHIBITED_EXTENSIONS=""
 SERVICES_TO_DISABLE=""
 CRITICAL_SERVICES=""
-MIN_PASSWORD_LENGTH=""
-PASSWORD_MAX_AGE=""
-PASSWORD_MIN_AGE=""
-UFW_ALLOW_SSH=""
-UFW_ALLOW_HTTP=""
-UFW_ALLOW_HTTPS=""
+MIN_PASSWORD_LENGTH="12"
+PASSWORD_MAX_AGE="90"
+PASSWORD_MIN_AGE="2"
+PASSWORD_WARN_AGE="7"
+PASSWORD_HISTORY="5"
+PASSWORD_COMPLEXITY="y"
+
+# Firewall defaults (y/n normalized by validate_config)
+UFW_ALLOW_SSH="y"
+UFW_ALLOW_HTTP="n"
+UFW_ALLOW_HTTPS="n"
+
+# README / auto-detect variables
+AUTHORIZED_ADMINS=""
+AUTHORIZED_USERS=""
+REQUIRED_SOFTWARE=""
+
+# Kernel/security params - default empty array
+KERNEL_SECURITY_PARAMS=()
+
+# Backup / logging related defaults
+CREATE_BACKUPS="y"
+BACKUP_RETENTION=30
+COMPRESS_BACKUPS="y"
+LOG_LEVEL="info"
+
+# Competition / behavior flags
+COMPETITION_MODE="n"
+INSTALL_X2GO="n"
+ENABLE_PARANOID_MODE="n"
+
+# Misc safe defaults
+SCORE_FILE="$SCRIPT_DIR/current_score.txt"
 
 # =============================================================================
 # LOGGING FUNCTIONS
@@ -112,7 +151,7 @@ log_warning() {
 
 # Header function
 print_header() {
-    clear
+    [[ -t 1 ]] && clear
     echo -e "${PURPLE}=============================================================================${NC}"
     echo -e "${WHITE}                    CyberPatriot Linux Mint Hardening Script${NC}"
     echo -e "${WHITE}                           AFA Competition Edition${NC}"
@@ -135,6 +174,9 @@ check_dependencies() {
         "ufw"
         "ss"
         "tee"
+        "cmp"
+        "sha256sum"
+        "mktemp"
     )
     
     local missing_commands=()
@@ -235,7 +277,7 @@ backup_file() {
 # =========================
 backup_pam_files() {
     # Backup common PAM files to allow safe revert
-    local files=(/etc/pam.d/common-auth /etc/pam.d/common-account /etc/pam.d/common-password /etc/pam.d/common-session /etc/pam.d/common-password /etc/pam.d/login /etc/pam.d/sshd)
+    local files=(/etc/pam.d/common-auth /etc/pam.d/common-account /etc/pam.d/common-password /etc/pam.d/common-session /etc/pam.d/login /etc/pam.d/sshd)
     for f in "${files[@]}"; do
         if [[ -f "$f" ]]; then
             backup_file "$f" || log_warning "Could not backup $f"
@@ -644,6 +686,8 @@ secure_ssh_host_keys() {
     local issues=0
     for key in /etc/ssh/ssh_host_*; do
         if [[ -f "$key" ]]; then
+            local owner
+            local perms
             owner=$(stat -c %U "$key")
             perms=$(stat -c %a "$key")
             if [[ "$owner" != "root" ]]; then
@@ -735,7 +779,7 @@ add_penalty() {
 
 # Display scoring dashboard
 show_scoring_dashboard() {
-    clear
+    [[ -t 1 ]] && clear
     print_header
     echo -e "${PURPLE}═══════════════════════════════════════════════════════════════════════════${NC}"
     echo -e "${WHITE}                          SCORING DASHBOARD${NC}"
@@ -1050,7 +1094,7 @@ generate_default_config() {
     local config_path="$1"
     mkdir -p "$(dirname "$config_path")"
     
-    cat > "$config_path" << 'EOF'
+    cat > "$config_path" <<EOF
 # CyberPatriot Configuration File - Auto-generated with defaults
 # Edit this file to customize behavior before running the script
 # Generated on: $(date)
@@ -2951,7 +2995,7 @@ forensics_base64_decode() {
     echo "Looking for base64 encoded messages..."
     
     # Search for base64 encoded content
-    find /home -name "*.txt" -o -name "Forensics*" 2>/dev/null | while read file; do
+    find /home -name "*.txt" -o -name "Forensics*" 2>/dev/null | while IFS= read -r file; do
         if grep -q "Forensics Question 1" "$file" 2>/dev/null; then
             log "Found Forensics Question 1 file: $file"
             echo "Content:"
@@ -2969,7 +3013,7 @@ forensics_find_files() {
     
     # Use locate to find MP3 files
     if command -v locate >/dev/null 2>&1; then
-        locate '*.mp3' 2>/dev/null | while read file; do
+        locate '*.mp3' 2>/dev/null | while IFS= read -r file; do
             if [[ -f "$file" ]]; then
                 log "Found MP3 file: $file"
                 echo "File: $file"
@@ -2980,7 +3024,7 @@ forensics_find_files() {
         done
     else
         log_warning "locate command not found. Using find instead..."
-        find /home -name "*.mp3" 2>/dev/null | while read file; do
+        find /home -name "*.mp3" 2>/dev/null | while IFS= read -r file; do
             log "Found MP3 file: $file"
             echo "File: $file"
         done
@@ -3304,7 +3348,7 @@ user_management_menu() {
         esac
         
         echo
-        read -p "Press Enter to continue..."
+        read -r -p "Press Enter to continue..." _unused
     done
 }
 
@@ -3783,11 +3827,8 @@ SYSCTL_PARAMS
     fi
 }
 
-# Alias for backward compatibility: redirect to comprehensive sysctl hardening
-deploy_sysctl_hardening() {
-    log "deploy_sysctl_hardening() is deprecated; calling configure_sysctl_comprehensive()"
-    configure_sysctl_comprehensive "$@"
-}
+# Note: `deploy_sysctl_hardening` implemented earlier to write sysctl.d file.
+# The comprehensive sysctl hardening is provided by `configure_sysctl_comprehensive`.
 
 # Comprehensive auditd file integrity monitoring
 configure_auditd_comprehensive() {
@@ -6615,7 +6656,7 @@ main() {
     # Main menu loop
     while true; do
         show_main_menu
-        read -p "Select option: " choice
+        read -r -p "Select option: " choice
         
         case $choice in
             1) forensics_menu ;;
@@ -6645,11 +6686,11 @@ main() {
             12) revert_menu ;;
             13) execute_all_hardening ;;
             14) 
-                clear
+                [[ -t 1 ]] && clear
                 echo -e "${CYAN}Log File Contents:${NC}"
                 cat "$LOG_FILE"
                 echo
-                read -p "Press Enter to continue..."
+                read -r -p "Press Enter to continue..." _unused
                 ;;
             15) clear_log ;;
             16) show_scoring_dashboard ;;
@@ -6661,7 +6702,7 @@ main() {
             *) 
                 log_error "Invalid option: $choice"
                 echo "Please select a valid option (1-17)"
-                read -p "Press Enter to continue..."
+                read -r -p "Press Enter to continue..." _unused
                 ;;
         esac
     done
