@@ -28,6 +28,10 @@ CONFIG_FILE="$SCRIPT_DIR/config.conf"  # Canonical config file (prefer config.co
 REVERT_DIR="$SCRIPT_DIR/reverts"
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 
+# Strict mode to catch issues early. Do NOT include set -e without understanding interactive prompts
+set -o pipefail
+set -u
+
 # Scoring System Variables
 SCORE_FILE="$SCRIPT_DIR/current_score.txt"
 POTENTIAL_POINTS=0
@@ -54,51 +58,9 @@ declare -A WORKFLOW_STATUS=(
 # Competition Profiles Directory
 PROFILES_DIR="$SCRIPT_DIR/competition_profiles"
 
-# Task Point Values
-declare -A TASK_POINTS=(
-    ["forensics_q1"]=6
-    ["forensics_q2"]=6
-    ["remove_unauthorized_user"]=4
-    ["fix_admin_privileges"]=4
-    ["change_weak_password"]=4
-    ["add_user_to_group"]=7
-    ["min_password_length"]=4
-    ["null_passwords_disabled"]=6
-    ["password_min_age"]=3
-    ["account_lockout"]=3
-    ["ufw_enabled"]=6
-    ["syn_cookies"]=5
-    ["ipv4_forwarding_disabled"]=4
-    ["ssh_root_disabled"]=6
-    ["shadow_permissions"]=5
-    ["grub_permissions"]=5
-    ["nginx_disabled"]=5
-    ["ftp_disabled"]=4
-    ["netcat_removed"]=5
-    ["automatic_updates"]=6
-    ["firefox_updated"]=5
-    ["thunderbird_updated"]=5
-    ["prohibited_mp3_removed"]=6
-    ["prohibited_software_removed"]=5
-    ["x2go_installed"]=5
-    # NEW PHASE 1 ENHANCEMENTS
-    ["password_policies_hardening"]=8
-    ["kernel_hardening"]=12
-    ["file_integrity_auditd"]=10
-    ["ssh_advanced_hardening"]=8
-    ["firewall_advanced_rules"]=8
-    ["apparmor_enforcement"]=8
-    ["user_verification_advanced"]=6
-    ["backdoor_detection"]=12
-    ["filesystem_hardening"]=6
-    ["clamav_antivirus"]=8
-    ["fail2ban_ids"]=8
-    ["rkhunter_detection"]=6
-    ["aide_integrity"]=8
-    ["ssh_key_management"]=5
-    ["device_restrictions"]=6
-    ["mount_options_hardening"]=6
-)
+
+# Task point values are declared lower in the file near configuration settings to avoid duplication.
+# Keep only a single authoritative `TASK_POINTS` array near the configuration section.
 
 # Configuration variables (will be loaded from config file)
 UNAUTHORIZED_USERS=""
@@ -121,22 +83,31 @@ UFW_ALLOW_HTTPS=""
 
 # Logging function
 log() {
-    echo -e "${CYAN}[$(date '+%Y-%m-%d %H:%M:%S')]${NC} $1" | tee -a "$LOG_FILE"
+    local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+    # Print colored output to stdout and raw message to log file
+    echo -e "${CYAN}${msg}${NC}"
+    echo "$msg" >>"$LOG_FILE"
 }
 
 # Error logging function
 log_error() {
-    echo -e "${RED}[ERROR]${NC} $1" | tee -a "$LOG_FILE"
+    local msg="[ERROR] $1"
+    echo -e "${RED}${msg}${NC}"
+    echo "$msg" >>"$LOG_FILE"
 }
 
 # Success logging function
 log_success() {
-    echo -e "${GREEN}[SUCCESS]${NC} $1" | tee -a "$LOG_FILE"
+    local msg="[SUCCESS] $1"
+    echo -e "${GREEN}${msg}${NC}"
+    echo "$msg" >>"$LOG_FILE"
 }
 
 # Warning logging function
 log_warning() {
-    echo -e "${YELLOW}[WARNING]${NC} $1" | tee -a "$LOG_FILE"
+    local msg="[WARNING] $1"
+    echo -e "${YELLOW}${msg}${NC}"
+    echo "$msg" >>"$LOG_FILE"
 }
 
 # Header function
@@ -182,20 +153,35 @@ check_dependencies() {
     return 0
 }
 
-# Check if running as root
+# Check if running as root or needing sudo
+# Allow running as root OR as a normal user with sudo – just adapt behavior accordingly
 check_root() {
     if [[ $EUID -eq 0 ]]; then
-        log_error "This script should not be run as root for security reasons."
-        log "Please run as a regular user with sudo privileges."
-        exit 1
+        # Running as root; warn but continue (many operations will simplify without sudo)
+        log_warning "Running the script as root. This is permitted but you may prefer running as a regular user with sudo."
+        return 0
+    else
+        # Not root: ensure sudo is available for privileged operations
+        if ! command -v sudo >/dev/null 2>&1; then
+            log_error "This script requires sudo for privileged operations. Please install sudo or run as root."
+            exit 1
+        fi
     fi
 }
 
 # Check sudo privileges
 check_sudo() {
+    # If already running as root, skip sudo validation
+    if [[ $EUID -eq 0 ]]; then
+        return 0
+    fi
+
     if ! sudo -n true 2>/dev/null; then
         log "This script requires sudo privileges. Please enter your password when prompted."
-        sudo -v
+        if ! sudo -v; then
+            log_error "sudo validation failed; please ensure the current user has sudo privileges."
+            exit 1
+        fi
     fi
 }
 
@@ -387,90 +373,15 @@ revert_pam_changes() {
 # Safe, high-value hardening helpers
 # =========================
 configure_ssh_hardening() {
-    local ssh_conf="/etc/ssh/sshd_config"
-    local tmp
-    tmp=$(mktemp) || { log_error "Could not create temp file for SSH config"; return 1; }
-
-    if [[ -f "$ssh_conf" ]]; then
-        sudo cp "$ssh_conf" "$tmp" || { log_error "Failed to copy $ssh_conf to temp"; rm -f "$tmp"; return 1; }
-    else
-        touch "$tmp"
-    fi
-
-    # Backup original
-    backup_file "$ssh_conf" || log_warning "SSH config backup failed or file missing"
-
-    # Apply conservative hardening changes (replace existing directives or add them)
-    # Do not disable PasswordAuthentication automatically to avoid lockout.
-    sudo sed -i -E 's/^\s*PermitRootLogin\s+.*/PermitRootLogin no/I' "$tmp" || true
-    grep -qEi '^\s*PermitRootLogin' "$tmp" || echo 'PermitRootLogin no' >> "$tmp"
-
-    sudo sed -i -E 's/^\s*PermitEmptyPasswords\s+.*/PermitEmptyPasswords no/I' "$tmp" || true
-    grep -qEi '^\s*PermitEmptyPasswords' "$tmp" || echo 'PermitEmptyPasswords no' >> "$tmp"
-
-    sudo sed -i -E 's/^\s*ChallengeResponseAuthentication\s+.*/ChallengeResponseAuthentication no/I' "$tmp" || true
-    grep -qEi '^\s*ChallengeResponseAuthentication' "$tmp" || echo 'ChallengeResponseAuthentication no' >> "$tmp"
-
-    sudo sed -i -E 's/^\s*X11Forwarding\s+.*/X11Forwarding no/I' "$tmp" || true
-    grep -qEi '^\s*X11Forwarding' "$tmp" || echo 'X11Forwarding no' >> "$tmp"
-
-    sudo sed -i -E 's/^\s*ClientAliveInterval\s+.*/ClientAliveInterval 300/I' "$tmp" || true
-    grep -qEi '^\s*ClientAliveInterval' "$tmp" || echo 'ClientAliveInterval 300' >> "$tmp"
-    sudo sed -i -E 's/^\s*ClientAliveCountMax\s+.*/ClientAliveCountMax 0/I' "$tmp" || true
-    grep -qEi '^\s*ClientAliveCountMax' "$tmp" || echo 'ClientAliveCountMax 0' >> "$tmp"
-
-    sudo sed -i -E 's/^\s*MaxAuthTries\s+.*/MaxAuthTries 3/I' "$tmp" || true
-    grep -qEi '^\s*MaxAuthTries' "$tmp" || echo 'MaxAuthTries 3' >> "$tmp"
-
-    sudo sed -i -E 's/^\s*Protocol\s+.*/Protocol 2/I' "$tmp" || true
-    grep -qEi '^\s*Protocol' "$tmp" || echo 'Protocol 2' >> "$tmp"
-
-    # Validate the temporary config using sshd -t -f (if available)
-    if sudo sshd -t -f "$tmp" 2>/dev/null; then
-        # Move into place safely
-        sudo cp "$tmp" "${ssh_conf}.new" || { log_error "Failed to copy new sshd_config"; rm -f "$tmp"; return 1; }
-        sudo mv "${ssh_conf}.new" "$ssh_conf" || { log_error "Failed to move new sshd_config into place"; rm -f "$tmp"; return 1; }
-        log_success "SSH configuration hardened and installed. Backup is in $BACKUP_DIR"
-        rm -f "$tmp"
-        return 0
-    else
-        log_error "sshd validation failed for proposed config; changes not applied. See temp file: $tmp"
-        return 1
-    fi
+    # Canonical advanced SSH hardening is performed by configure_ssh_advanced()
+    log "configure_ssh_hardening() is deprecated; calling configure_ssh_advanced()"
+    configure_ssh_advanced "$@"
 }
 
 install_and_configure_fail2ban() {
-    local jail_dir="/etc/fail2ban/jail.d"
-    local jail_file="$jail_dir/cyberpatriot-ssh.local"
-
-    # Attempt to install package if apt is available
-    if command -v apt-get >/dev/null 2>&1; then
-        sudo apt-get update -y >/dev/null 2>&1 || true
-        sudo apt-get install -y fail2ban >/dev/null 2>&1 || log_warning "Could not install fail2ban automatically"
-    fi
-
-    sudo mkdir -p "$jail_dir" || true
-    if [[ -f "$jail_file" ]]; then
-        backup_file "$jail_file" || log_warning "Could not backup existing fail2ban jail file"
-    fi
-
-    sudo tee "$jail_file" > /dev/null <<'EOF'
-[sshd]
-enabled = true
-port    = ssh
-filter  = sshd
-logpath = /var/log/auth.log
-maxretry = 5
-findtime = 600
-bantime = 3600
-EOF
-
-    log_success "fail2ban jail for SSH written to $jail_file"
-    # Try to restart service if systemctl exists
-    if command -v systemctl >/dev/null 2>&1; then
-        sudo systemctl enable fail2ban.service >/dev/null 2>&1 || true
-        sudo systemctl restart fail2ban.service >/dev/null 2>&1 || log_warning "Could not restart fail2ban; please restart manually"
-    fi
+    # Legacy alias kept for compatibility with older scripts
+    log "install_and_configure_fail2ban() is an alias for install_fail2ban() - calling install_fail2ban()"
+    install_fail2ban "$@"
 }
 
 disable_usb_storage() {
@@ -3872,6 +3783,12 @@ SYSCTL_PARAMS
     fi
 }
 
+# Alias for backward compatibility: redirect to comprehensive sysctl hardening
+deploy_sysctl_hardening() {
+    log "deploy_sysctl_hardening() is deprecated; calling configure_sysctl_comprehensive()"
+    configure_sysctl_comprehensive "$@"
+}
+
 # Comprehensive auditd file integrity monitoring
 configure_auditd_comprehensive() {
     log "Configuring comprehensive file integrity monitoring with auditd..."
@@ -4339,9 +4256,10 @@ configure_unattended_upgrades() {
         # Enable automatic updates
         echo 'APT::Periodic::Update-Package-Lists "1";' | sudo tee /etc/apt/apt.conf.d/20auto-upgrades > /dev/null
         echo 'APT::Periodic::Download-Upgradeable-Packages "1";' | sudo tee -a /etc/apt/apt.conf.d/20auto-upgrades > /dev/null
-        echo 'APT::Periodic::AutoclassUpgradeable-Packages "1";' | sudo tee -a /etc/apt/apt.conf.d/20auto-upgrades > /dev/null
+        echo 'APT::Periodic::AutocleanInterval "7";' | sudo tee -a /etc/apt/apt.conf.d/20auto-upgrades > /dev/null
         echo 'APT::Periodic::Unattended-Upgrade "1";' | sudo tee -a /etc/apt/apt.conf.d/20auto-upgrades > /dev/null
-        echo 'APT::Periodic::AutoclassUpgradeable-Packages-Reboot "false";' | sudo tee -a /etc/apt/apt.conf.d/20auto-upgrades > /dev/null
+        # Disable automatic reboot by unattended-upgrades
+        echo 'Unattended-Upgrade::Automatic-Reboot "false";' | sudo tee -a /etc/apt/apt.conf.d/20auto-upgrades > /dev/null
         
         log_success "Automatic security updates configured"
     fi
@@ -4473,13 +4391,17 @@ Compression no
 MaxStartups 3:50:10
 EOF
     
-    # Configure allowed users based on authorized users list
-    echo "AllowUsers $(whoami)" | sudo tee -a /etc/ssh/sshd_config > /dev/null
-    if [[ -n "$AUTHORIZED_USERS" ]]; then
-        for user in $AUTHORIZED_USERS; do
-            sudo sed -i "/^AllowUsers/ s/$/ $user/" /etc/ssh/sshd_config
-        done
+    # Configure allowed users based on authorized users list (do not remove existing AllowUsers entry patterns)
+    local allow_line="AllowUsers $(whoami)"
+    if [[ -n "$AUTHORIZED_ADMINS" ]]; then
+        allow_line+=" $AUTHORIZED_ADMINS"
     fi
+    if [[ -n "$AUTHORIZED_USERS" ]]; then
+        allow_line+=" $AUTHORIZED_USERS"
+    fi
+    # Remove existing AllowUsers line(s) and add a fresh one
+    sudo sed -i '/^AllowUsers\s/d' /etc/ssh/sshd_config || true
+    echo "$allow_line" | sudo tee -a /etc/ssh/sshd_config > /dev/null
     
     # Restart SSH service
     sudo systemctl restart ssh
@@ -6089,8 +6011,8 @@ configure_ssh_advanced() {
     # Backup sshd_config
     backup_file "/etc/ssh/sshd_config"
     
-    # Get authorized users from config
-    local authorized_users="${NON_ADMIN_USERS} ${AUTHORIZED_ADMINS}"
+    # Get authorized users from config (non-admins is not a list of authorized users)
+    local authorized_users="${AUTHORIZED_USERS} ${AUTHORIZED_ADMINS}"
     authorized_users=$(echo "$authorized_users" | tr ' ' '\n' | sort -u | tr '\n' ' ' | sed 's/ $//')
     
     log "Configuring comprehensive SSH security settings..."
@@ -6260,6 +6182,12 @@ configure_firewall_advanced() {
         log_error "Failed to enable UFW"
         return 1
     fi
+}
+
+# Backwards-compatible alias: configure_firewall_hardened calls the advanced firewall implementation
+configure_firewall_hardened() {
+    log "configure_firewall_hardened() is deprecated; calling configure_firewall_advanced()"
+    configure_firewall_advanced "$@"
 }
 
 # ============================================================================
