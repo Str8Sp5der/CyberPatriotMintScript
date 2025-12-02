@@ -1,4 +1,10 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# NOTE: If you see errors like '/bin/bash^M: bad interpreter' or '$'\r': command not found',
+# your copy of this file likely has Windows CRLF line endings. Convert to LF before running:
+#   dos2unix CyberPatriot_Hardening.sh
+# or
+#   sed -i 's/\r$//' CyberPatriot_Hardening.sh
+# A .gitattributes file is included to help enforce LF endings on checkout.
 # Requires: bash >= 4 (uses associative arrays, shopt, mapfile)
 
 # =============================================================================
@@ -10,6 +16,14 @@
 # Description: Comprehensive system hardening script for Linux Mint systems
 #              Based on CyberPatriot Ubuntu 22 Training Image Answer Key
 # =============================================================================
+
+# -----------------------------------------------------------------------------
+# CHANGELOG (brief) - Added for Mint portability
+# - 2025-12-02 GitHub Copilot (AI Assistant): Added distro detection, tolerant
+#   dependency checks, service helper functions, and safe SSH/PAM change helper.
+#   These changes adapt behavior for Linux Mint while preserving Ubuntu paths.
+#   See commit message suggestion in repository root when committing.
+# -----------------------------------------------------------------------------
 
 # Color codes for output
 RED='\033[0;31m'
@@ -68,6 +82,49 @@ declare -A WORKFLOW_STATUS=(
 )
 # Competition Profiles Directory
 PROFILES_DIR="$SCRIPT_DIR/competition_profiles"
+
+# ---------------------------
+# Distro detection
+# ---------------------------
+detect_distro() {
+    # Populate DISTRO_ID, DISTRO_NAME, DISTRO_LIKE
+    if [[ -f /etc/os-release ]]; then
+        . /etc/os-release
+        DISTRO_ID="${ID:-unknown}"
+        DISTRO_NAME="${NAME:-$PRETTY_NAME}"
+        DISTRO_LIKE="${ID_LIKE:-}"
+    else
+        DISTRO_ID="$(uname -s)"
+        DISTRO_NAME="$DISTRO_ID"
+        DISTRO_LIKE=""
+    fi
+
+    # Normalize common aliases
+    case "$DISTRO_ID" in
+        linuxmint|mint)
+            DISTRO_ID="linuxmint"
+            ;;
+        ubuntu)
+            DISTRO_ID="ubuntu"
+            ;;
+    esac
+
+    log "Detected distribution: $DISTRO_NAME (ID=$DISTRO_ID, ID_LIKE=${DISTRO_LIKE})"
+    export DISTRO_ID DISTRO_NAME DISTRO_LIKE
+
+    # Auto-switch flags
+    if [[ "$DISTRO_ID" == "linuxmint" || "$DISTRO_LIKE" == *"ubuntu"* ]]; then
+        IS_MINT="n"
+        # If explicitly linuxmint
+        if [[ "$DISTRO_ID" == "linuxmint" ]]; then
+            IS_MINT="y"
+        fi
+    else
+        IS_MINT="n"
+    fi
+    export IS_MINT
+}
+# NOTE: detect_distro will be invoked after logging is available (below)
 
 
 # Task point values are declared lower in the file near configuration settings to avoid duplication.
@@ -161,7 +218,10 @@ print_header() {
     echo
 }
 
-# Check required dependencies
+# Now that logging functions are defined, run distro detection so `log` is available
+detect_distro
+
+# Check required dependencies (tolerant for Mint differences)
 check_dependencies() {
     local required_commands=(
         "apt-get"
@@ -171,28 +231,128 @@ check_dependencies() {
         "awk"
         "find"
         "systemctl"
-        "ufw"
-        "ss"
         "tee"
         "cmp"
         "sha256sum"
         "mktemp"
     )
-    
-    local missing_commands=()
+
+    # Commands that are nice-to-have but optional on Mint
+    local optional_commands=(
+        "ufw"        # firewall may not be present by default on Mint
+        "aa-status"  # AppArmor commonly absent on Mint
+        "aide"       # AIDE not installed by default on Mint images
+        "chrony"
+        "fail2ban"
+        "ss"         # ss should exist but if not, fall back to netstat
+    )
+
+    local missing_required=()
     for cmd in "${required_commands[@]}"; do
-        if ! command -v "$cmd" &> /dev/null; then
-            missing_commands+=("$cmd")
+        if ! command -v "$cmd" &>/dev/null; then
+            missing_required+=("$cmd")
         fi
     done
-    
-    if ((${#missing_commands[@]} > 0)); then
-        log_error "Missing required commands: ${missing_commands[*]}"
+
+    if ((${#missing_required[@]} > 0)); then
+        log_error "Missing required commands: ${missing_required[*]}. These are required for safe operation."
+        # Only fail if absolutely core commands missing (apt-get or systemctl or sudo)
+        for m in "${missing_required[@]}"; do
+            if [[ "$m" == "apt-get" || "$m" == "systemctl" || "$m" == "sudo" ]]; then
+                log_error "Core command $m is missing. Aborting."
+                return 1
+            fi
+        done
+        log_warning "Non-core required commands missing: ${missing_required[*]}. Attempting best-effort continuation."
+    fi
+
+    # Warn about optional commands but do not abort
+    local missing_optional=()
+    for cmd in "${optional_commands[@]}"; do
+        if ! command -v "$cmd" &>/dev/null; then
+            missing_optional+=("$cmd")
+        fi
+    done
+    if ((${#missing_optional[@]} > 0)); then
+        log_warning "Optional commands not found on this system: ${missing_optional[*]}. Some features will be skipped or adapted."
+    fi
+
+    log_success "Dependency check completed (required missing: ${#missing_required[@]}, optional missing: ${#missing_optional[@]})"
+    return 0
+}
+
+# ---------------------------
+# Service helpers
+# ---------------------------
+# Return 0 if a service unit exists (unit-file) or is known
+svc_exists() {
+    local name="$1"
+    # check for .service and plain unit
+    if systemctl list-unit-files --type=service | grep -qw "${name}.service"; then
+        return 0
+    fi
+    if systemctl list-unit-files --type=service | grep -qw "^${name}$"; then
+        return 0
+    fi
+    # some systems name sshd vs ssh
+    if systemctl list-unit-files --type=service | grep -Eiq "^(${name}|${name}d).service$"; then
+        return 0
+    fi
+    # fallback: check for binary
+    if command -v "$name" &>/dev/null; then
+        return 0
+    fi
+    return 1
+}
+
+# Enable/start unit if present using best candidate name
+enable_service_if_present() {
+    local want="$1"
+    local candidates=("$want" "${want}d")
+    for c in "${candidates[@]}"; do
+        if svc_exists "$c"; then
+            log "Enabling and starting service: $c"
+            sudo systemctl enable --now "$c" 2>/dev/null || sudo systemctl start "$c" 2>/dev/null || log_warning "Could not start $c"
+            return 0
+        fi
+    done
+    log_warning "No service found for $want"
+    return 1
+}
+
+# Apply SSHD config safely: backup, validate (sshd -t), copy, reload and restore on failure
+apply_sshd_config_safe() {
+    # $1: path to new config file (temporary)
+    local newconf="$1"
+    local ts="$TIMESTAMP"
+    if [[ -z "$newconf" || ! -f "$newconf" ]]; then
+        log_error "apply_sshd_config_safe called without a valid new config file"
         return 1
     fi
-    
-    log_success "All dependencies found"
-    return 0
+
+    sudo cp /etc/ssh/sshd_config "/etc/ssh/sshd_config.backup.$ts" || log_warning "Could not backup sshd_config"
+
+    if sudo /usr/sbin/sshd -t -f "$newconf" 2>/dev/null; then
+        sudo cp "$newconf" /etc/ssh/sshd_config
+        # try reload using whichever unit exists
+        if enable_service_if_present ssh || enable_service_if_present sshd; then
+            if ! sudo systemctl reload ssh 2>/dev/null && ! sudo systemctl reload sshd 2>/dev/null; then
+                log_warning "Reload failed; restoring old sshd_config"
+                sudo cp "/etc/ssh/sshd_config.backup.$ts" /etc/ssh/sshd_config
+                sudo systemctl restart ssh 2>/dev/null || sudo systemctl restart sshd 2>/dev/null || log_error "Could not restart SSH after restore; manual intervention required"
+                return 1
+            else
+                log_success "SSHD config applied and reloaded successfully"
+                return 0
+            fi
+        else
+            log_warning "No ssh service unit found to reload after applying config"
+            return 1
+        fi
+    else
+        log_error "New sshd_config failed syntax check; not applying"
+        return 1
+    fi
 }
 
 # Check if running as root or needing sudo
@@ -226,6 +386,84 @@ check_sudo() {
         fi
     fi
 }
+
+# ---------------------------
+# CLI flags: --auto and --mint-mode
+# ---------------------------
+AUTO_MODE="n"
+MINT_MODE="auto" # auto|force|off
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --auto) AUTO_MODE="y"; shift ;;
+        --mint-mode) MINT_MODE="$2"; shift 2 ;;
+        --help|-h) echo "Usage: $0 [--auto] [--mint-mode auto|force|off]"; exit 0 ;;
+        *) shift ;;
+    esac
+done
+
+# Interpret MINT_MODE
+if [[ "$MINT_MODE" == "auto" ]]; then
+    if [[ "$IS_MINT" == "y" ]]; then
+        MINT_MODE="force"
+    else
+        MINT_MODE="off"
+    fi
+fi
+export MINT_MODE AUTO_MODE
+log "MINT_MODE=$MINT_MODE AUTO_MODE=$AUTO_MODE"
+
+
+# ---------------------------
+# Mint validation checks
+# ---------------------------
+validate_on_mint() {
+    log "Running Mint validation checks..."
+    local ok=0
+
+    # AppArmor
+    if command -v aa-status >/dev/null 2>&1; then
+        log "AppArmor present"
+    else
+        log_warning "AppArmor missing (expected on some Mint installs)"
+        ok=$((ok+1))
+    fi
+
+    # Firewall
+    if command -v ufw >/dev/null 2>&1; then
+        log "ufw present"
+    else
+        log_warning "ufw missing"
+        ok=$((ok+1))
+    fi
+
+    # SSH unit
+    if svc_exists ssh || svc_exists sshd; then
+        log "SSH service present"
+    else
+        log_warning "SSH service not found"
+        ok=$((ok+1))
+    fi
+
+    # Firefox
+    if ( command -v snap >/dev/null 2>&1 && snap list 2>/dev/null | grep -q '^firefox' ) || dpkg -l 2>/dev/null | grep -qE 'firefox|firefox-esr'; then
+        log "Firefox present"
+    else
+        log_warning "Firefox not present"
+        ok=$((ok+1))
+    fi
+
+    if [[ $ok -gt 0 ]]; then
+        log_warning "Validation detected $ok differences from Ubuntu defaults; script will adapt on Mint."
+    else
+        log_success "Validation OK"
+    fi
+}
+
+# Run validation if forced mint mode is active
+if [[ "$MINT_MODE" == "force" ]]; then
+    validate_on_mint
+fi
 
 # Backup function with verification
 backup_file() {
@@ -916,13 +1154,21 @@ check_penalties() {
         add_penalty "OpenSSH service stopped" 5
     fi
     
-    # Check if Firefox is installed
-    if ! dpkg -l | grep -q firefox 2>/dev/null; then
+    # Check Firefox: could be snap or deb
+    if command -v snap >/dev/null 2>&1 && snap list 2>/dev/null | grep -q '^firefox'; then
+        log "Firefox is installed via snap"
+    elif dpkg -l 2>/dev/null | grep -qE 'firefox|firefox-esr'; then
+        log "Firefox is installed as Debian package"
+    else
         add_penalty "Firefox removed" 5
     fi
-    
-    # Check if Thunderbird is installed
-    if ! dpkg -l | grep -q thunderbird 2>/dev/null; then
+
+    # Thunderbird: check snap first then apt
+    if command -v snap >/dev/null 2>&1 && snap list 2>/dev/null | grep -q '^thunderbird'; then
+        log "Thunderbird is installed via snap"
+    elif dpkg -l 2>/dev/null | grep -q thunderbird; then
+        log "Thunderbird is installed as Debian package"
+    else
         add_penalty "Thunderbird removed" 5
     fi
     
@@ -1228,9 +1474,21 @@ load_config() {
         backup_file "$CONFIG_FILE" 2>/dev/null || true
     fi
     
-    # Load and validate configuration
+    # Load and validate configuration (clean CRLF if present)
     log "Loading configuration from $CONFIG_FILE"
-    source "$CONFIG_FILE" || log_error "Failed to source config file"
+    # Create a cleaned temporary copy to avoid $'\r' errors on Windows-edited files
+    cfg_tmp=$(mktemp -t cyberpatriot_config.XXXX) || cfg_tmp="${CONFIG_FILE}.clean"
+    if command -v sed >/dev/null 2>&1; then
+        sed 's/\r$//' "$CONFIG_FILE" > "$cfg_tmp" || cp "$CONFIG_FILE" "$cfg_tmp"
+    else
+        tr -d '\r' < "$CONFIG_FILE" > "$cfg_tmp" || cp "$CONFIG_FILE" "$cfg_tmp"
+    fi
+    # shellcheck source=/dev/null
+    source "$cfg_tmp" || log_error "Failed to source config file"
+    # remove temp if it was created in /tmp
+    if [[ "$cfg_tmp" == /tmp/* || "$cfg_tmp" == /var/tmp/* ]]; then
+        rm -f "$cfg_tmp" || true
+    fi
     
     # Validate configuration (now forgiving with defaults)
     validate_config
@@ -1378,7 +1636,10 @@ start_competition_timer() {
 
 README_FILE=""
 declare -A README_CACHE
-DESKTOP_PATHS=("/home/*/Desktop" "$HOME/Desktop" "/Desktop")
+# Expand desktop paths to include localized names and fallbacks for Mint
+DESKTOP_PATHS=("/home/*/Desktop" "$HOME/Desktop" "/Desktop" "/home/*/Plocha" "/home/*/Escritorio" "/home/*/Bureau")
+# Also check common Mint-specific locations (sometimes README placed in /home/username or root)
+DESKTOP_PATHS+=("/home/*" "/")
 
 # Enhanced README file finder with multiple format support
 find_readme() {
@@ -2663,8 +2924,17 @@ revert_ssh_config() {
     local backup_file=$(find "$BACKUP_DIR" -name "sshd_config_*" | tail -1)
     if [[ -f "$backup_file" ]]; then
         sudo cp "$backup_file" "/etc/ssh/sshd_config"
-        sudo systemctl restart ssh
-        log_success "Restored SSH configuration from backup"
+        # Validate syntax before attempting to restart
+        if sudo /usr/sbin/sshd -t -f /etc/ssh/sshd_config 2>/dev/null; then
+            if svc_exists ssh || svc_exists sshd; then
+                sudo systemctl restart ssh 2>/dev/null || sudo systemctl restart sshd 2>/dev/null || log_error "Could not restart SSH after restore; manual intervention required"
+                log_success "Restored SSH configuration from backup"
+            else
+                log_warning "No SSH service unit found to restart after restore; backup restored but service not restarted"
+            fi
+        else
+            log_error "Restored sshd_config failed syntax check; backup left in place for manual inspection"
+        fi
     fi
 }
 
@@ -3041,10 +3311,16 @@ forensics_trash_analysis() {
         ls -la ~/.local/share/Trash/files/
         
         # Look for specific files mentioned in forensics questions
-        find ~/.local/share/Trash/files -name "*.jpg" -o -name "*.png" -o -name "*.txt" 2>/dev/null | while read file; do
+        # Collect files first to avoid subshell read issues during interactive prompts
+        mapfile -t _trash_files < <(find ~/.local/share/Trash/files -name "*.jpg" -o -name "*.png" -o -name "*.txt" 2>/dev/null)
+        for file in "${_trash_files[@]}"; do
             echo "Found file in trash: $file"
-            echo "Analyze file? (y/n)"
-            read -r response
+            if [[ -r /dev/tty ]]; then
+                read -r -p "Analyze file? (y/n): " response < /dev/tty
+            else
+                log_warning "Non-interactive shell; skipping interactive analysis for $file"
+                continue
+            fi
             if [[ "$response" =~ ^[Yy]$ ]]; then
                 file "$file"
                 if [[ "$file" == *.jpg ]] || [[ "$file" == *.png ]]; then
@@ -3161,24 +3437,38 @@ change_weak_passwords() {
     
     # Check for users with weak passwords (this is a basic check)
     echo "Checking user accounts..."
-    cut -d: -f1 /etc/passwd | grep -E '^[a-zA-Z]' | while read user; do
-        if [[ "$user" != "root" ]]; then
-            echo "User: $user"
-            echo "Change password for $user? (y/n/skip all)"
-            read -r response
-            case $response in
-                [Yy]*)
-                    sudo passwd "$user"
-                    log_success "Password changed for: $user"
-                    ;;
-                "skip all")
-                    break
-                    ;;
-                *)
-                    log "Skipped password change for: $user"
-                    ;;
-            esac
+    # Read users into an array to avoid subshell/read issues when prompting interactively
+    mapfile -t _cp_users < <(cut -d: -f1 /etc/passwd | grep -E '^[a-zA-Z]')
+    for user in "${_cp_users[@]}"; do
+        if [[ "$user" == "root" ]]; then
+            continue
         fi
+        echo "User: $user"
+        # Use /dev/tty for interactive prompts so piped input doesn't consume the answer
+        if [[ -r /dev/tty ]]; then
+            read -r -p "Change password for $user? (y/n/skip all): " response < /dev/tty
+        else
+            # Non-interactive fallback: skip
+            log_warning "Non-interactive shell detected; skipping password change for $user"
+            continue
+        fi
+
+        case $response in
+            [Yy]*)
+                if sudo passwd "$user"; then
+                    log_success "Password changed for: $user"
+                else
+                    log_error "Failed to change password for: $user"
+                fi
+                ;;
+            "skip all")
+                log "Skipping remaining password changes as requested"
+                break
+                ;;
+            *)
+                log "Skipped password change for: $user"
+                ;;
+        esac
     done
 }
 
@@ -3192,36 +3482,22 @@ disable_ssh_root_login() {
         return 1
     fi
 
-    # Backup sshd_config
+    # Backup sshd_config (timestamped) and operate on a temp file to avoid lockouts
     backup_file "/etc/ssh/sshd_config"
 
-    # Safely modify or add PermitRootLogin directive
-    if sudo grep -qiE '^\s*PermitRootLogin' /etc/ssh/sshd_config 2>/dev/null; then
-        sudo sed -i 's/^\s*PermitRootLogin.*/PermitRootLogin no/Ig' /etc/ssh/sshd_config
-    else
-        echo "PermitRootLogin no" | sudo tee -a /etc/ssh/sshd_config > /dev/null
-    fi
+    tmp=$(mktemp) || { log_error "Could not create temp file"; return 1; }
+    sudo cp /etc/ssh/sshd_config "$tmp"
+    # Ensure PermitRootLogin is set to no in the temp file
+    sudo sed -i 's/^#\?\s*PermitRootLogin .*/PermitRootLogin no/Ig' "$tmp" || true
 
-    # Ensure root password-based login disabled (if UsePAM present, leave alone)
-    # Validate config before restarting to avoid lockout
-    if sudo sshd -t 2>/dev/null; then
-        log "sshd config validated, restarting SSH service to apply changes..."
-        if sudo systemctl restart ssh 2>/dev/null || sudo systemctl restart sshd 2>/dev/null; then
-            log_success "SSH root login disabled and SSH restarted"
-            add_points "ssh_root_disabled" 6 || true
-            return 0
-        else
-            log_error "Failed to restart SSH service. Please check /etc/ssh/sshd_config manually."
-            return 1
-        fi
+    # Use transactional apply helper which validates and reloads safely
+    if apply_sshd_config_safe "$tmp"; then
+        add_points "ssh_root_disabled" 6 || true
+        rm -f "$tmp"
+        return 0
     else
-        log_error "sshd configuration test failed after modification; attempting to revert backup"
-        # Attempt to restore latest backup
-        local latest_backup=$(ls -1t "$BACKUP_DIR/sshd_config_"* 2>/dev/null | head -n1 || true)
-        if [[ -n "$latest_backup" ]]; then
-            sudo cp "$latest_backup" /etc/ssh/sshd_config || true
-            log_warning "Restored sshd_config from $latest_backup; please inspect before retrying changes"
-        fi
+        log_error "Failed to apply SSH config safely; restored or left backup in place"
+        rm -f "$tmp"
         return 1
     fi
 }
@@ -4409,28 +4685,32 @@ configure_ssh() {
     # Enhanced SSH security settings
     echo "Applying enhanced SSH security configuration..."
     
-    # Basic security settings
-    sudo sed -i 's/#*PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config
-    sudo sed -i 's/#*Protocol.*/Protocol 2/' /etc/ssh/sshd_config
-    sudo sed -i 's/#*PermitEmptyPasswords.*/PermitEmptyPasswords no/' /etc/ssh/sshd_config
-    sudo sed -i 's/#*PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
-    sudo sed -i 's/#*X11Forwarding.*/X11Forwarding no/' /etc/ssh/sshd_config
-    
+    # Apply changes to a temp file and then apply safely to avoid locking out remote users
+    tmp=$(mktemp) || { log_error "Could not create temp file for SSH config"; return 1; }
+    sudo cp /etc/ssh/sshd_config "$tmp" || { log_error "Could not copy sshd_config to temp"; rm -f "$tmp"; return 1; }
+
+    # Basic security settings (operate on temp file as unprivileged user then validate)
+    sed -i 's/^#*\s*PermitRootLogin.*/PermitRootLogin no/Ig' "$tmp" || true
+    sed -i 's/^#*\s*Protocol.*/Protocol 2/Ig' "$tmp" || true
+    sed -i 's/^#*\s*PermitEmptyPasswords.*/PermitEmptyPasswords no/Ig' "$tmp" || true
+    sed -i 's/^#*\s*PasswordAuthentication.*/PasswordAuthentication yes/Ig' "$tmp" || true
+    sed -i 's/^#*\s*X11Forwarding.*/X11Forwarding no/Ig' "$tmp" || true
+
     # Timeouts and connection settings
-    sudo sed -i 's/#*LoginGraceTime.*/LoginGraceTime 60/' /etc/ssh/sshd_config
-    sudo sed -i 's/#*MaxAuthTries.*/MaxAuthTries 3/' /etc/ssh/sshd_config
-    sudo sed -i 's/#*ClientAliveInterval.*/ClientAliveInterval 300/' /etc/ssh/sshd_config
-    sudo sed -i 's/#*ClientAliveCountMax.*/ClientAliveCountMax 2/' /etc/ssh/sshd_config
-    
-    # Additional security configurations
-    cat << EOF | sudo tee -a /etc/ssh/sshd_config > /dev/null
+    sed -i 's/^#*\s*LoginGraceTime.*/LoginGraceTime 60/Ig' "$tmp" || true
+    sed -i 's/^#*\s*MaxAuthTries.*/MaxAuthTries 3/Ig' "$tmp" || true
+    sed -i 's/^#*\s*ClientAliveInterval.*/ClientAliveInterval 300/Ig' "$tmp" || true
+    sed -i 's/^#*\s*ClientAliveCountMax.*/ClientAliveCountMax 2/Ig' "$tmp" || true
+
+    # Additional security configurations appended to temp file
+    cat <<'SSH_CFG_EXTRA' >> "$tmp"
 
 # Enhanced SSH security settings
 AllowAgentForwarding no
 AllowTcpForwarding no
 Compression no
 MaxStartups 3:50:10
-EOF
+SSH_CFG_EXTRA
     
     # Configure allowed users based on authorized users list (do not remove existing AllowUsers entry patterns)
     local allow_line="AllowUsers $(whoami)"
@@ -4440,13 +4720,17 @@ EOF
     if [[ -n "$AUTHORIZED_USERS" ]]; then
         allow_line+=" $AUTHORIZED_USERS"
     fi
-    # Remove existing AllowUsers line(s) and add a fresh one
-    sudo sed -i '/^AllowUsers\s/d' /etc/ssh/sshd_config || true
-    echo "$allow_line" | sudo tee -a /etc/ssh/sshd_config > /dev/null
-    
-    # Restart SSH service
-    sudo systemctl restart ssh
-    log_success "SSH security configured"
+    # Remove existing AllowUsers line(s) and add a fresh one to the temp file
+    sed -i '/^AllowUsers\s/d' "$tmp" || true
+    echo "$allow_line" >> "$tmp"
+
+    # Apply the temp sshd config safely (validates syntax and reloads unit)
+    if apply_sshd_config_safe "$tmp"; then
+        log_success "SSH security configured"
+    else
+        log_error "Failed to apply SSH security config safely; original config retained in backups"
+    fi
+    rm -f "$tmp"
 }
 
 configure_enhanced_network_security() {
@@ -4894,17 +5178,23 @@ remove_prohibited_files() {
     for type in "${media_types[@]}"; do
         echo "Searching for $type files..."
         
-        # Find files and log them
-        find /home -name "$type" -type f 2>/dev/null | while read file; do
+        # Find files and log them. Collect first to avoid subshell read issues when prompting.
+        mapfile -t _found_files < <(find /home -name "$type" -type f 2>/dev/null)
+        for file in "${_found_files[@]}"; do
+            [[ -z "$file" ]] && continue
             echo "Found: $file" | tee -a "$prohibited_log"
             echo "Size: $(du -h "$file" | cut -f1)" >> "$prohibited_log"
             echo "Owner: $(stat -c '%U' "$file")" >> "$prohibited_log"
             echo "Modified: $(stat -c '%y' "$file")" >> "$prohibited_log"
             echo "-----------------------------------------" >> "$prohibited_log"
-            
+
             echo "Found file: $file"
-            echo "Remove? (y/n)"
-            read -r response
+            if [[ -r /dev/tty ]]; then
+                read -r -p "Remove? (y/n): " response < /dev/tty
+            else
+                log_warning "Non-interactive shell; skipping removal prompt for $file"
+                continue
+            fi
             if [[ "$response" =~ ^[Yy]$ ]]; then
                 sudo rm "$file"
                 log_success "Removed: $file"
@@ -4915,11 +5205,17 @@ remove_prohibited_files() {
     
     # Search for files without groups
     echo -e "\nChecking for files without valid groups..."
-    find /home -nogroup 2>/dev/null | while read file; do
+    mapfile -t _nogroup_files < <(find /home -nogroup 2>/dev/null)
+    for file in "${_nogroup_files[@]}"; do
+        [[ -z "$file" ]] && continue
         echo "File without group: $file" | tee -a "$prohibited_log"
         echo "Current permissions: $(stat -c '%a %U' "$file")" >> "$prohibited_log"
-        echo "Fix permissions? (y/n)"
-        read -r response
+        if [[ -r /dev/tty ]]; then
+            read -r -p "Fix permissions? (y/n): " response < /dev/tty
+        else
+            log_warning "Non-interactive shell; skipping group fix for $file"
+            continue
+        fi
         if [[ "$response" =~ ^[Yy]$ ]]; then
             sudo chown :users "$file"
             log_success "Fixed group ownership for: $file"
@@ -4928,11 +5224,17 @@ remove_prohibited_files() {
     
     # Check for world-writable files
     echo -e "\nChecking for world-writable files..."
-    find /home -type f -perm -002 2>/dev/null | while read file; do
+    mapfile -t _ww_files < <(find /home -type f -perm -002 2>/dev/null)
+    for file in "${_ww_files[@]}"; do
+        [[ -z "$file" ]] && continue
         echo "World-writable file: $file" | tee -a "$prohibited_log"
         echo "Current permissions: $(stat -c '%a %U' "$file")" >> "$prohibited_log"
-        echo "Fix permissions? (y/n)"
-        read -r response
+        if [[ -r /dev/tty ]]; then
+            read -r -p "Fix permissions? (y/n): " response < /dev/tty
+        else
+            log_warning "Non-interactive shell; skipping permission fix for $file"
+            continue
+        fi
         if [[ "$response" =~ ^[Yy]$ ]]; then
             sudo chmod o-w "$file"
             log_success "Fixed permissions for: $file"
