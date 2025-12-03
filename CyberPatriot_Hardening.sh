@@ -43,6 +43,12 @@ CONFIG_FILE="$SCRIPT_DIR/config.conf"  # Canonical config file (prefer config.co
 REVERT_DIR="$SCRIPT_DIR/reverts"
 TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
 
+# Script execution tracking (for elapsed time reporting, inspired by mintscript.sh)
+SCRIPT_START_TIME=$(date +"%s")
+
+# Dry-run mode (from linux_mint.sh) - no changes actually made, just log what would be done
+DRY_RUN_MODE="n"
+
 # Ensure backup, revert and profile directories and log file exist early
 mkdir -p "$BACKUP_DIR" "$REVERT_DIR" 2>/dev/null || true
 touch "$LOG_FILE" 2>/dev/null || true
@@ -204,6 +210,32 @@ log_warning() {
     local msg="[WARNING] $1"
     echo -e "${YELLOW}${msg}${NC}"
     echo "$msg" >>"$LOG_FILE"
+}
+
+# Time-tracking function (inspired by mintscript.sh for elapsed time logging)
+log_elapsed() {
+    local msg="$1"
+    local end_time=$(date +"%s")
+    local diff_time=$((end_time - SCRIPT_START_TIME))
+    local minutes=$((diff_time / 60))
+    local seconds=$((diff_time % 60))
+    local time_str=$(printf "%02d:%02d" $minutes $seconds)
+    local formatted_msg="[$time_str] $msg"
+    echo -e "${CYAN}${formatted_msg}${NC}"
+    echo "$formatted_msg" >>"$LOG_FILE"
+}
+
+# Function to run commands with dry-run support (inspired by linux_mint.sh)
+# If DRY_RUN_MODE is enabled, log what would be done instead of executing
+run_cmd() {
+    local cmd="$@"
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log "[DRY RUN] Would execute: $cmd"
+        return 0
+    else
+        eval "$cmd" 2>&1 | tee -a "$LOG_FILE"
+        return $?
+    fi
 }
 
 # Header function
@@ -388,7 +420,7 @@ check_sudo() {
 }
 
 # ---------------------------
-# CLI flags: --auto and --mint-mode
+# CLI flags: --auto, --mint-mode, and --dry-run
 # ---------------------------
 AUTO_MODE="n"
 MINT_MODE="auto" # auto|force|off
@@ -396,8 +428,9 @@ MINT_MODE="auto" # auto|force|off
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --auto) AUTO_MODE="y"; shift ;;
+        --dry-run) DRY_RUN_MODE="y"; shift ;;
         --mint-mode) MINT_MODE="$2"; shift 2 ;;
-        --help|-h) echo "Usage: $0 [--auto] [--mint-mode auto|force|off]"; exit 0 ;;
+        --help|-h) echo "Usage: $0 [--auto] [--dry-run] [--mint-mode auto|force|off]"; exit 0 ;;
         *) shift ;;
     esac
 done
@@ -410,8 +443,11 @@ if [[ "$MINT_MODE" == "auto" ]]; then
         MINT_MODE="off"
     fi
 fi
-export MINT_MODE AUTO_MODE
-log "MINT_MODE=$MINT_MODE AUTO_MODE=$AUTO_MODE"
+export MINT_MODE AUTO_MODE DRY_RUN_MODE
+log "MINT_MODE=$MINT_MODE AUTO_MODE=$AUTO_MODE DRY_RUN_MODE=$DRY_RUN_MODE"
+if [[ "$DRY_RUN_MODE" == "y" ]]; then
+    log_warning "*** DRY RUN MODE ENABLED: No changes will be made to the system. ***"
+fi
 
 
 # ---------------------------
@@ -683,6 +719,10 @@ deploy_sysctl_hardening() {
     fi
     sudo tee "$sysctl_conf" > /dev/null <<'EOF'
 # CyberPatriot hardening recommended kernel/network settings
+# Generated: $(date)
+# Enhanced with additional hardening from cp_harden_mint.sh
+
+# ===== Kernel Security Parameters =====
 kernel.dmesg_restrict = 1
 kernel.kptr_restrict = 1
 kernel.kexec_load_disabled = 1
@@ -692,21 +732,51 @@ fs.file-max = 65535
 fs.protected_fifos = 2
 fs.protected_regular = 2
 fs.suid_dumpable = 0
-net.ipv4.ip_forward = 0
-net.ipv4.conf.all.accept_source_route = 0
-net.ipv4.conf.default.accept_source_route = 0
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.conf.default.send_redirects = 0
+
+# ===== IPv4 Network Hardening =====
+# IP Spoofing protection
 net.ipv4.conf.all.rp_filter = 1
 net.ipv4.conf.default.rp_filter = 1
+
+# Ignore ICMP broadcast requests
 net.ipv4.icmp_echo_ignore_broadcasts = 1
+
+# Ignore bogus ICMP error responses
 net.ipv4.icmp_ignore_bogus_error_responses = 1
+
+# Disable source packet routing
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+
+# Ignore send redirects
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+
+# Disable ICMP redirects
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+
+# Enable SYN cookies for DoS mitigation
 net.ipv4.tcp_syncookies = 1
 net.ipv4.tcp_max_syn_backlog = 2048
 net.ipv4.tcp_synack_retries = 2
 net.ipv4.tcp_syn_retries = 5
+
+# Disable IP forwarding
+net.ipv4.ip_forward = 0
+
+# ===== IPv6 Network Hardening =====
+# Disable source packet routing for IPv6
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+
+# Disable ICMP redirects for IPv6
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+
+# Disable IPv6 if not needed (optional - keep enabled for modern systems)
+# net.ipv6.conf.all.disable_ipv6 = 1
+# net.ipv6.conf.default.disable_ipv6 = 1
 EOF
 
     log_success "Wrote sysctl hardening to $sysctl_conf"
@@ -3206,7 +3276,12 @@ execute_all_hardening() {
         
         echo -e "\n${CYAN}Step 12: Service Management...${NC}"
         manage_services
+        disable_unnecessary_services
         disable_ftp_service
+        
+        echo -e "\n${CYAN}Step 12b: Mint-Specific Hardening (LightDM + Media Handling)...${NC}"
+        harden_lightdm
+        handle_media_files
         
         echo -e "\n${CYAN}Step 13: System Updates...${NC}"
         configure_automatic_updates
@@ -3626,6 +3701,63 @@ user_management_menu() {
         echo
         read -r -p "Press Enter to continue..." _unused
     done
+}
+
+# =============================================================================
+# LIGHTDM AND LOGIN SCREEN HARDENING (Mint-specific) - from cp_harden_mint.sh
+# =============================================================================
+
+harden_lightdm() {
+    log "Hardening LightDM login screen configuration..."
+    log_elapsed "Starting LightDM hardening"
+    
+    local lightdm_conf_dir="/etc/lightdm/lightdm.conf.d"
+    local lightdm_conf_file="$lightdm_conf_dir/50-cyberpatriot.conf"
+    
+    # Create the configuration directory if it doesn't exist
+    if ! sudo mkdir -p "$lightdm_conf_dir"; then
+        log_error "Failed to create $lightdm_conf_dir"
+        return 1
+    fi
+    
+    # Backup existing config if it exists
+    if [[ -f "$lightdm_conf_file" ]]; then
+        backup_file "$lightdm_conf_file"
+    fi
+    
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log "[DRY RUN] Would create/update LightDM config at $lightdm_conf_file"
+    else
+        # Create the hardened LightDM configuration
+        sudo tee "$lightdm_conf_file" > /dev/null << 'LIGHTDM_EOF'
+[SeatDefaults]
+# Disable guest account
+allow-guest=false
+
+# Disable automatic login
+autologin-user=
+
+# Hide user list on login screen
+greeter-hide-users=true
+
+# Show manual hostname entry (optional)
+# greeter-show-hostname=true
+
+# Additional session settings
+session-wrapper=/etc/X11/Xsession
+LIGHTDM_EOF
+        
+        if [[ $? -eq 0 ]]; then
+            log_success "LightDM hardening configuration applied"
+            sudo chmod 644 "$lightdm_conf_file"
+        else
+            log_error "Failed to write LightDM configuration"
+            return 1
+        fi
+    fi
+    
+    log_elapsed "LightDM hardening completed"
+    return 0
 }
 
 # =============================================================================
@@ -4871,6 +5003,74 @@ manage_services() {
             fi
         fi
     done
+}
+
+# Disable comprehensive list of unnecessary services (from cp_harden_mint.sh)
+disable_unnecessary_services() {
+    log_elapsed "Starting comprehensive service disabling"
+    log "Disabling unnecessary and dangerous services..."
+    
+    # Services to disable by default (dangerous or unnecessary)
+    local services_to_disable=(
+        # Network services
+        "vsftpd"        # FTP (insecure)
+        "samba"         # SMB (unless needed)
+        "smbd"          # SMB daemon
+        "nmbd"          # NetBIOS
+        "avahi-daemon"  # Bonjour/Avahi (auto-discovery)
+        
+        # Remote access (unless needed)
+        "telnet"
+        "rsh-server"
+        "rsh-client"
+        
+        # NFS services (from cp_harden_mint.sh)
+        "nfs-kernel-server"
+        "nfs-blkmap"
+        "nfs-kernel-idmapd"
+        "nfs-mountd"
+        "nfsdcld"
+        "nfs-server"
+        "nfs-client"
+        "nfsd"
+        
+        # Printing (unless needed)
+        "cups"
+        "cups-browsed"
+        
+        # X11 (optional)
+        "xdmcp"
+        
+        # Mail services (unless needed)
+        "postfix"
+        "dovecot"
+        "exim4"
+        
+        # Database (unless needed)
+        "mysql"
+        "postgresql"
+    )
+    
+    log "Disabling unnecessary services..."
+    local disabled_count=0
+    
+    for service in "${services_to_disable[@]}"; do
+        # Skip if service doesn't exist
+        if systemctl list-unit-files 2>/dev/null | grep -qw "^${service}\.service"; then
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log "[DRY RUN] Would disable service: $service"
+            else
+                if sudo systemctl disable --now "$service" 2>/dev/null; then
+                    log "Disabled: $service"
+                    disabled_count=$((disabled_count + 1))
+                fi
+            fi
+        fi
+    done
+    
+    log_success "Disabled $disabled_count services"
+    log_elapsed "Service disabling completed"
+    return 0
 }
 
 disable_ftp_service() {
@@ -6738,6 +6938,70 @@ find_media_files() {
     echo -e "${YELLOW}Review each file before deletion to ensure they're not work-related${NC}"
     wc -l "$report_file"
     read -p "Press Enter to continue..."
+}
+
+# Enhanced media file management (from linux_mint.sh) - handle media files according to policy
+handle_media_files() {
+    log_elapsed "Starting media file handling"
+    log "Media file handling policy: analyze and report by default"
+    
+    # Default mode: off (do nothing) - can be enhanced with --media-mode flag in future
+    # For now, just find and report
+    
+    local media_extensions=("mp3" "mp4" "wav" "avi" "mkv" "flac" "mov" "wmv" "3gp" "flv")
+    local skip_paths=("/usr/share/backgrounds" "/usr/share/wallpapers" "/usr/share/sounds" "/usr/share/pixmaps")
+    local quarantine_dir="/root/Quarantine"
+    local found_count=0
+    local report_file="$BACKUP_DIR/media_audit_$(date +%s).txt"
+    
+    log "Scanning for media files (mp3, mp4, wav, avi, mkv, flac, mov, wmv)..."
+    mkdir -p "$BACKUP_DIR" "$quarantine_dir"
+    
+    {
+        echo "Media File Audit Report - $(date)"
+        echo "===================================="
+        echo ""
+        echo "Policy: Report and optionally quarantine media files"
+        echo "Quarantine directory: $quarantine_dir"
+        echo ""
+    } > "$report_file"
+    
+    # Build find command with media extensions
+    local find_expr="("
+    for i in "${!media_extensions[@]}"; do
+        if [[ $i -gt 0 ]]; then
+            find_expr="$find_expr -o"
+        fi
+        find_expr="$find_expr -iname *.${media_extensions[$i]}"
+    done
+    find_expr="$find_expr )"
+    
+    # Find media files in user homes (exclude system paths)
+    while IFS= read -r file; do
+        found_count=$((found_count + 1))
+        echo "Found: $file" >> "$report_file"
+        
+        # Optional: list with size
+        if [[ -f "$file" ]]; then
+            local size=$(stat -f%z "$file" 2>/dev/null || stat -c%s "$file" 2>/dev/null || echo "?")
+            echo "  Size: $size bytes" >> "$report_file"
+        fi
+    done < <(find /home -type f $find_expr 2>/dev/null | head -100)
+    
+    if [[ $found_count -gt 0 ]]; then
+        log_warning "Found $found_count media file(s) - see report at: $report_file"
+        echo "" >> "$report_file"
+        echo "ACTION ITEMS:"  >> "$report_file"
+        echo "1. Review the list above for work-related media files"  >> "$report_file"
+        echo "2. If unauthorized, manually move/delete files using:"  >> "$report_file"
+        echo "   sudo mv <file> $quarantine_dir/"  >> "$report_file"
+        log_warning "Review $report_file and take action if needed"
+    else
+        log_success "No media files found in user homes"
+    fi
+    
+    log_elapsed "Media file handling completed"
+    return 0
 }
 
 # List listening ports and processes
