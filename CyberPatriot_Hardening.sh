@@ -156,6 +156,7 @@ PASSWORD_COMPLEXITY="y"
 UFW_ALLOW_SSH="y"
 UFW_ALLOW_HTTP="n"
 UFW_ALLOW_HTTPS="n"
+DISABLE_FIREFOX_ACCOUNTS="n"
 
 # README / auto-detect variables
 AUTHORIZED_ADMINS=""
@@ -1604,6 +1605,69 @@ load_config() {
     CONFIG_CACHE["load_time"]=$(date +%s)
     
     log_success "Configuration loaded successfully with defaults applied"
+
+    # Optionally load JSON-based image configuration (image-config.json) if present
+    if command -v jq >/dev/null 2>&1; then
+        load_image_json_config || true
+    else
+        log "jq not available; skipping optional image-config.json parsing"
+    fi
+}
+
+# Load lightweight image-config.json (JSON schema) to override a few safe options
+load_image_json_config() {
+    local json_paths=("$SCRIPT_DIR/image-config.json" "$SCRIPT_DIR/image-config.example.json" "$SCRIPT_DIR/image-config.example.jsonc")
+    local json_file=""
+    for p in "${json_paths[@]}"; do
+        if [[ -f "$p" ]]; then
+            json_file="$p"
+            break
+        fi
+    done
+    if [[ -z "$json_file" ]]; then
+        log "No image-config.json found; skipping JSON-based overrides"
+        return 0
+    fi
+
+    log "Parsing image configuration from: $json_file"
+
+    # Optional: defaultDenyIncoming -> UFW_DEFAULT_INCOMING
+    if jq -e '.defaultDenyIncoming // empty' "$json_file" >/dev/null 2>&1; then
+        local deny=$(jq -r '.defaultDenyIncoming' "$json_file")
+        if [[ "$deny" == "true" || "$deny" == "True" ]]; then
+            UFW_DEFAULT_INCOMING="deny"
+            log "image-config: defaultDenyIncoming=true => UFW_DEFAULT_INCOMING=deny"
+        fi
+    fi
+
+    # sysctl flags: tcpSyncookies
+    if jq -e '.sysctl.tcpSyncookies // empty' "$json_file" >/dev/null 2>&1; then
+        local tcpSync=$(jq -r '.sysctl.tcpSyncookies' "$json_file")
+        if [[ "$tcpSync" == "true" ]]; then
+            # Ensure the sysctl deployment function will include the setting (no direct sysctl writes here)
+            export ENABLE_TCP_SYNCOOKIES=1
+            log "image-config: sysctl.tcpSyncookies=true (will ensure tcp_syncookies enabled)"
+        fi
+    fi
+
+    # Media extension overrides
+    if jq -e '.linux.media.userDeletion.includeExtensions // empty' "$json_file" >/dev/null 2>&1; then
+        mapfile -t MEDIA_EXTENSIONS < <(jq -r '.linux.media.userDeletion.includeExtensions[]' "$json_file")
+        if [[ ${#MEDIA_EXTENSIONS[@]} -gt 0 ]]; then
+            log "image-config: overriding media extensions to: ${MEDIA_EXTENSIONS[*]}"
+        fi
+    fi
+
+    # Browser options
+    if jq -e '.disableFirefoxAccounts // empty' "$json_file" >/dev/null 2>&1; then
+        local disableFF=$(jq -r '.disableFirefoxAccounts' "$json_file")
+        if [[ "$disableFF" == "true" ]]; then
+            DISABLE_FIREFOX_ACCOUNTS="y"
+            log "image-config: disableFirefoxAccounts=true => DISABLE_FIREFOX_ACCOUNTS=y"
+        fi
+    fi
+
+    return 0
 }
 # Configuration Profile System for CyberPatriot
 # Allows quick loading of common competition scenarios
@@ -5667,6 +5731,97 @@ detect_remove_netcat() {
     fi
 }
 
+detect_remove_vnc() {
+    log "Detecting and removing VNC servers and startup entries..."
+    echo -e "${YELLOW}VNC Backdoor Detection${NC}"
+
+    local found_any="n"
+
+    # Detect running VNC-like processes (x11vnc, Xtightvnc, tightvnc, vnc4server, vino)
+    if pgrep -f "x11vnc|Xtightvnc|tightvnc|vnc4server|vino-server|vino" >/dev/null 2>&1; then
+        found_any="y"
+        log_warning "Found VNC-like process running"
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log "(dry-run) Would attempt to stop VNC processes"
+        else
+            sudo pkill -f "x11vnc|Xtightvnc|tightvnc|vnc4server|vino-server|vino" || true
+        fi
+    fi
+
+    # Check for package-installed common VNC servers
+    local vnc_pkgs=("x11vnc" "tightvncserver" "tigervnc-standalone-server" "vnc4server" "vino")
+    for pkg in "${vnc_pkgs[@]}"; do
+        if dpkg -l 2>/dev/null | awk '{print $2}' | grep -xq "$pkg"; then
+            found_any="y"
+            log_warning "Detected installed VNC package: $pkg"
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log "(dry-run) Would purge package: $pkg"
+            else
+                backup_file "/var/lib/dpkg/info/${pkg}.list" || true
+                sudo apt-get purge -y "$pkg" || log_warning "Failed to purge $pkg"
+            fi
+        fi
+    done
+
+    # Remove known VNC binaries if lingering
+    local vnc_bins=("/usr/bin/x11vnc" "/usr/bin/tightvncserver" "/usr/bin/tigervnc" "/usr/bin/vncserver" "/usr/bin/vino-server")
+    for f in "${vnc_bins[@]}"; do
+        if [[ -f "$f" ]]; then
+            found_any="y"
+            log "Found VNC binary: $f"
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log "(dry-run) Would remove $f"
+            else
+                sudo rm -f "$f" || log_warning "Failed to remove $f"
+            fi
+        fi
+    done
+
+    # Disable / stop systemd services that match vnc
+    if systemctl list-units --type=service --all | grep -qi "vnc"; then
+        found_any="y"
+        log_warning "Found systemd units containing 'vnc'"
+        # Enumerate matching service names
+        mapfile -t _vnc_services < <(systemctl list-unit-files | grep -i vnc | awk '{print $1}' || true)
+        for svc in "${_vnc_services[@]}"; do
+            if [[ -n "$svc" ]]; then
+                if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                    log "(dry-run) Would disable and stop $svc"
+                else
+                    sudo systemctl stop "$svc" 2>/dev/null || true
+                    sudo systemctl disable "$svc" 2>/dev/null || true
+                    # Leave the unit file but back it up before removal
+                    if [[ -f "/etc/systemd/system/$svc" ]]; then
+                        backup_file "/etc/systemd/system/$svc" || true
+                        sudo rm -f "/etc/systemd/system/$svc" || true
+                    fi
+                fi
+            fi
+        done
+    fi
+
+    # Search and comment-out VNC related init scripts or cron entries
+    for file in /etc/init.d/* /etc/init/* /etc/cron.*/* /etc/crontab; do
+        [[ -e "$file" ]] || continue
+        if grep -qi "vnc\|x11vnc\|tightvnc\|tigervnc\|vino" "$file" 2>/dev/null; then
+            found_any="y"
+            log "VNC keyword found in $file"
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log "(dry-run) Would comment-out VNC lines in $file"
+            else
+                backup_file "$file" || true
+                sudo sed -i.bak -E 's/^(.*(vnc|x11vnc|tightvnc|tigervnc|vino).*)/# \1/i' "$file" || true
+            fi
+        fi
+    done
+
+    if [[ "$found_any" == "y" ]]; then
+        log_success "VNC detection/cleanup actions completed (or dry-run logged)"
+    else
+        log "No VNC packages, services, or processes detected"
+    fi
+}
+
 # =============================================================================
 # ADVANCED SECURITY FUNCTIONS
 # =============================================================================
@@ -5870,6 +6025,35 @@ EOF
     
     log_success "Comprehensive auditd file integrity monitoring configured"
     add_points "file_integrity_auditd" 10
+}
+
+# Enable Apache 'security' configuration (if apache2 present)
+enable_apache_security_conf() {
+    log "Checking for Apache and enabling standard 'security' conf if available..."
+    if ! dpkg -l 2>/dev/null | awk '{print $2}' | grep -q "apache2"; then
+        log "Apache2 not installed; skipping a2enconf security"
+        return 0
+    fi
+
+    if ! command -v a2enconf >/dev/null 2>&1; then
+        log_warning "a2enconf not available; cannot enable apache configs"
+        return 0
+    fi
+
+    # If security.conf exists in conf-available, enable it
+    if [[ -f "/etc/apache2/conf-available/security.conf" ]]; then
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log "(dry-run) Would run: a2enconf security && systemctl reload apache2"
+            return 0
+        fi
+
+        log "Enabling apache security conf and reloading service"
+        sudo a2enconf security || log_warning "a2enconf returned non-zero"
+        sudo systemctl reload apache2 2>/dev/null || sudo service apache2 reload 2>/dev/null || log_warning "Failed to reload apache2"
+        log_success "Apache security conf enabled (if present)"
+    else
+        log "Apache security.conf not found in /etc/apache2/conf-available"
+    fi
 }
 
 # USB Device Restrictions
@@ -6163,7 +6347,55 @@ user_pref(\"browser.search.suggest.enabled\", false);
         log "Applied Firefox security settings to: $prefs_file"
     done
     
+    # Optionally disable Firefox Accounts/system sync if requested
+    if [[ "${DISABLE_FIREFOX_ACCOUNTS,,}" == "y" ]]; then
+        disable_firefox_accounts
+    fi
+
     log_success "Firefox security configured"
+}
+
+# Disable Firefox Accounts and Sync (system policy and per-profile prefs)
+disable_firefox_accounts() {
+    log "Disabling Firefox Accounts and Sync (systemwide and per-profile)..."
+    echo -e "${YELLOW}Disable Firefox Accounts${NC}"
+
+    # System-wide policy file to hard-disable accounts and sync where supported
+    local policies_dir="/etc/firefox/policies"
+    local policies_file="$policies_dir/policies.json"
+
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log "(dry-run) Would create or update $policies_file to disable Firefox Accounts/sync"
+    else
+        sudo mkdir -p "$policies_dir"
+        backup_file "$policies_file" || true
+        sudo tee "$policies_file" > /dev/null << 'EOF'
+{
+  "policies": {
+    "DisableFirefoxAccounts": true,
+    "DisableSync": true
+  }
+}
+EOF
+        log_success "Wrote Firefox policies to $policies_file"
+    fi
+
+    # Also update existing user prefs.js files (best-effort) to disable accounts/sync
+    find /home -name "prefs.js" -path "*/firefox/*" 2>/dev/null | while read -r prefs; do
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log "(dry-run) Would add identity.fxaccounts.enabled=false and services.sync.enabled=false to $prefs"
+        else
+            if ! grep -q 'identity.fxaccounts.enabled' "$prefs" 2>/dev/null; then
+                echo 'user_pref("identity.fxaccounts.enabled", false);' | sudo tee -a "$prefs" > /dev/null || true
+            fi
+            if ! grep -q 'services.sync.enabled' "$prefs" 2>/dev/null; then
+                echo 'user_pref("services.sync.enabled", false);' | sudo tee -a "$prefs" > /dev/null || true
+            fi
+            log "Patched user prefs: $prefs"
+        fi
+    done
+
+    log_success "Firefox Accounts disable actions completed (or dry-run logged)"
 }
 
 disable_guest_accounts() {
@@ -6520,6 +6752,7 @@ advanced_security_menu() {
                 clear_rc_local_config
                 configure_enhanced_network_security
                 configure_clamav
+                enable_apache_security_conf
                 configure_firefox_security
                 disable_guest_accounts
                 configure_pam_cracklib
@@ -6531,6 +6764,7 @@ advanced_security_menu() {
                 install_x2go
                 disable_ftp_service
                 detect_remove_netcat
+                detect_remove_vnc
                 configure_sysctl_comprehensive
                 configure_auditd_comprehensive
                 configure_ssh_advanced
@@ -6551,6 +6785,7 @@ advanced_security_menu() {
                 log_success "All advanced security tasks completed!"
                 ;;
             28) break ;;
+            29) detect_remove_vnc ;;
             *) log_error "Invalid option" ;;
         esac
         
@@ -7144,7 +7379,12 @@ handle_media_files() {
     # Default mode: off (do nothing) - can be enhanced with --media-mode flag in future
     # For now, just find and report
     
-    local media_extensions=("mp3" "mp4" "wav" "avi" "mkv" "flac" "mov" "wmv" "3gp" "flv")
+    # Allow overrides from image-config.json parsing (set in load_image_json_config)
+    if [[ -n "${MEDIA_EXTENSIONS[*]:-}" ]]; then
+        local media_extensions=("${MEDIA_EXTENSIONS[@]}")
+    else
+        local media_extensions=("mp3" "mp4" "wav" "avi" "mkv" "flac" "mov" "wmv" "3gp" "flv")
+    fi
     local skip_paths=("/usr/share/backgrounds" "/usr/share/wallpapers" "/usr/share/sounds" "/usr/share/pixmaps")
     local quarantine_dir="/root/Quarantine"
     local found_count=0
