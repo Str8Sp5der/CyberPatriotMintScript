@@ -420,31 +420,35 @@ check_sudo() {
 }
 
 # ---------------------------
-# CLI flags: --auto, --mint-mode, and --dry-run
+# CLI flags: --auto (optionally --auto=auto|force|off) and --dry-run.
+# Mint detection/behaviour is integrated into --auto. Passing --auto without
+# a parameter auto-detects and only applies Mint-specific steps when detected.
 # ---------------------------
 AUTO_MODE="n"
-MINT_MODE="auto" # auto|force|off
+AUTO_MINT_MODE="auto" # auto|force|off (integrated into --auto)
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --auto) AUTO_MODE="y"; shift ;;
+        --auto) AUTO_MODE="y"; AUTO_MINT_MODE="auto"; shift ;;
+        --auto=*) AUTO_MODE="y"; AUTO_MINT_MODE="${1#--auto=}"; shift ;;
         --dry-run) DRY_RUN_MODE="y"; shift ;;
-        --mint-mode) MINT_MODE="$2"; shift 2 ;;
-        --help|-h) echo "Usage: $0 [--auto] [--dry-run] [--mint-mode auto|force|off]"; exit 0 ;;
+        --help|-h) echo "Usage: $0 [--auto[=auto|force|off]] [--dry-run]"; exit 0 ;;
         *) shift ;;
     esac
 done
 
-# Interpret MINT_MODE
-if [[ "$MINT_MODE" == "auto" ]]; then
+# Interpret AUTO_MINT_MODE: if set to 'auto', switch to 'force' when a Mint
+# distro is detected; otherwise treat as 'off'. Keep AUTO_MODE as boolean for
+# non-interactive behavior.
+if [[ "$AUTO_MINT_MODE" == "auto" ]]; then
     if [[ "$IS_MINT" == "y" ]]; then
-        MINT_MODE="force"
+        AUTO_MINT_MODE="force"
     else
-        MINT_MODE="off"
+        AUTO_MINT_MODE="off"
     fi
 fi
-export MINT_MODE AUTO_MODE DRY_RUN_MODE
-log "MINT_MODE=$MINT_MODE AUTO_MODE=$AUTO_MODE DRY_RUN_MODE=$DRY_RUN_MODE"
+export AUTO_MINT_MODE AUTO_MODE DRY_RUN_MODE
+log "AUTO_MINT_MODE=$AUTO_MINT_MODE AUTO_MODE=$AUTO_MODE DRY_RUN_MODE=$DRY_RUN_MODE"
 if [[ "$DRY_RUN_MODE" == "y" ]]; then
     log_warning "*** DRY RUN MODE ENABLED: No changes will be made to the system. ***"
 fi
@@ -497,7 +501,7 @@ validate_on_mint() {
 }
 
 # Run validation if forced mint mode is active
-if [[ "$MINT_MODE" == "force" ]]; then
+if [[ "$AUTO_MINT_MODE" == "force" ]]; then
     validate_on_mint
 fi
 

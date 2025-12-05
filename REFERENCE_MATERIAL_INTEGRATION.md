@@ -80,10 +80,10 @@ This document summarizes the enhancements made to `CyberPatriot_Hardening.sh` by
 ### CLI Flags
 ```bash
 # Old
-sudo ./CyberPatriot_Hardening.sh --auto --mint-mode auto|force|off
+sudo ./CyberPatriot_Hardening.sh --auto[=auto|force|off]  # e.g. --auto, --auto=force
 
 # New
-sudo ./CyberPatriot_Hardening.sh [--auto] [--dry-run] [--mint-mode auto|force|off]
+sudo ./CyberPatriot_Hardening.sh [--auto[=auto|force|off]] [--dry-run]
 ```
 
 ### Execute All Hardening Flow
@@ -129,7 +129,7 @@ disable_unnecessary_services()   # Comprehensive service disabling
 1. **Test dry-run mode**: `sudo ./CyberPatriot_Hardening.sh --dry-run`
 2. **Review media audit**: Check generated reports before executing full hardening
 3. **Monitor execution**: Watch elapsed time logging for performance insights
-4. **Enable Mint mode**: `sudo ./CyberPatriot_Hardening.sh --auto --mint-mode force`
+4. **Enable Mint mode (force)**: `sudo ./CyberPatriot_Hardening.sh --auto=force`
 
 ### For Further Enhancement
 1. Add `--media-mode` flag (delete, quarantine, report-only) for media handling
