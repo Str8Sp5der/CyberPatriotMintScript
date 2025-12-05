@@ -5264,32 +5264,111 @@ write_apt_sources_for_distro() {
         return 1
     fi
 
-    local target_file="/etc/apt/sources.list.d/cyberpatriot-sources.list"
+    # Allow tests to override the destination for safety (export CYBERPATRIOT_APT_TARGET=/tmp/whatever)
+    local target_file="${CYBERPATRIOT_APT_TARGET:-/etc/apt/sources.list.d/cyberpatriot-sources.list}"
     # Backup existing target file if present
     if [[ -f "$target_file" ]]; then
         backup_file "$target_file" || log_warning "Could not back up existing $target_file"
     fi
 
-    # Generate lines via helper to allow dry-run/testing
-    local lines
-    mapfile -t lines < <(generate_apt_sources_lines "$distro" "$codename" "$orig_id" "$mint_codename")
+    # Generate candidate lines via helper (allow dry-run/testing)
+    local candidates
+    mapfile -t candidates < <(generate_apt_sources_lines "$distro" "$codename" "$orig_id" "$mint_codename")
 
-    # Ensure file exists and has safe perms
-    sudo touch "$target_file"
-    sudo chmod 644 "$target_file" || true
+    # Normalize and filter empty lines from candidates
+    local desired_lines=()
+    for l in "${candidates[@]}"; do
+        l="$(echo "$l" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        [[ -z "$l" ]] && continue
+        desired_lines+=("$l")
+    done
 
-    # Append only sources that are not already declared anywhere under /etc/apt
-    for line in "${lines[@]}"; do
-        if sudo grep -R --fixed-strings -- "${line}" /etc/apt 2>/dev/null >/dev/null; then
-            log "Skipping already-declared source: $line"
+    if [[ ${#desired_lines[@]} -eq 0 ]]; then
+        log_warning "No apt sources generated for $distro/$codename; nothing to do."
+        return 0
+    fi
+
+    # Determine which of the desired lines are already present anywhere under /etc/apt
+    local missing=()
+    for l in "${desired_lines[@]}"; do
+        if grep -R --fixed-strings -- "$l" /etc/apt 2>/dev/null >/dev/null; then
+            log "Skipping already-declared source: $l"
         else
-            echo "$line" | sudo tee -a "$target_file" > /dev/null
-            log "Added source: $line"
+            missing+=("$l")
         fi
     done
 
-    # Refresh package lists
-    sudo apt-get update -y || true
+    if [[ ${#missing[@]} -eq 0 ]]; then
+        log "All candidate apt sources are already declared in /etc/apt — nothing to add."
+        return 0
+    fi
+
+    # Ensure destination directory exists (use sudo when writing)
+    local target_dir
+    target_dir="$(dirname -- "$target_file")"
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log "DRY RUN: would ensure directory exists: $target_dir"
+    else
+        sudo mkdir -p -- "$target_dir" || { log_error "Failed to create $target_dir"; return 1; }
+    fi
+
+    # Prepare combined content: if target exists, read and preserve unique entries, else start empty
+    local tmpfile
+    tmpfile="/tmp/cyberpatriot-sources.list.$$.tmp"
+
+    if [[ -f "$target_file" ]]; then
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log "DRY RUN: would read existing file $target_file and merge missing lines"
+        else
+            # Read existing lines into temp file (preserve order but de-duplicate)
+            sudo awk 'NF' "$target_file" | sed -e 's/[[:space:]]*$//' > "$tmpfile" || true
+        fi
+    else
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log "DRY RUN: would create new file $target_file with missing apt sources"
+        else
+            : > "$tmpfile" || true
+        fi
+    fi
+
+    # When not dry-run, append only missing unique lines to temp file
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        for l in "${missing[@]}"; do
+            log "DRY RUN: would add source: $l"
+        done
+    else
+        # Ensure we have a temp file to work with
+        if [[ ! -f "$tmpfile" ]]; then
+            : > "$tmpfile" || true
+        fi
+
+        # Add missing lines, but avoid any duplicates in the temp file itself
+        for l in "${missing[@]}"; do
+            if grep -F -- "$l" "$tmpfile" >/dev/null 2>&1; then
+                log "Skipping duplicate candidate in merged output: $l"
+            else
+                echo "$l" >> "$tmpfile"
+                log "Added source: $l"
+            fi
+        done
+
+        # Make a backup copy of the existing target (if present)
+        if [[ -f "$target_file" ]]; then
+            local backup_path="${target_file}.bak.$(date +%Y%m%dT%H%M%S)"
+            sudo cp -p -- "$target_file" "$backup_path" || log_warning "Failed to create backup $backup_path"
+            log "Backed up existing $target_file -> $backup_path"
+        fi
+
+        # Write the temp file into place atomically
+        sudo install -m 0644 "$tmpfile" "$target_file" || { log_error "Failed to install $tmpfile -> $target_file"; rm -f "$tmpfile" 2>/dev/null || true; return 1; }
+        rm -f "$tmpfile" || true
+
+        log "Wrote apt sources to $target_file"
+
+        # Update apt lists to reflect new sources
+        sudo apt-get update -y || log_warning "apt-get update failed or partially failed"
+    fi
+
     return 0
 }
 
