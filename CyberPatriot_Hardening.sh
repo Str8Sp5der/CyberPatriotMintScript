@@ -734,9 +734,28 @@ fs.protected_regular = 2
 fs.suid_dumpable = 0
 
 # ===== IPv4 Network Hardening =====
-# IP Spoofing protection
+# Disable ICMP redirects
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+
+# Disable IP redirecting
+net.ipv4.ip_forward = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+
+# Disable IP spoofing protection
 net.ipv4.conf.all.rp_filter = 1
 net.ipv4.conf.default.rp_filter = 1
+
+# Disable IP source routing
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+
+# SYN Flood Protection
+net.ipv4.tcp_max_syn_backlog = 2048
+net.ipv4.tcp_synack_retries = 2
+net.ipv4.tcp_syn_retries = 5
+net.ipv4.tcp_syncookies = 1
 
 # Ignore ICMP broadcast requests
 net.ipv4.icmp_echo_ignore_broadcasts = 1
@@ -744,28 +763,12 @@ net.ipv4.icmp_echo_ignore_broadcasts = 1
 # Ignore bogus ICMP error responses
 net.ipv4.icmp_ignore_bogus_error_responses = 1
 
-# Disable source packet routing
-net.ipv4.conf.all.accept_source_route = 0
-net.ipv4.conf.default.accept_source_route = 0
-
-# Ignore send redirects
-net.ipv4.conf.all.send_redirects = 0
-net.ipv4.conf.default.send_redirects = 0
-
-# Disable ICMP redirects
-net.ipv4.conf.all.accept_redirects = 0
-net.ipv4.conf.default.accept_redirects = 0
-
-# Enable SYN cookies for DoS mitigation
-net.ipv4.tcp_syncookies = 1
-net.ipv4.tcp_max_syn_backlog = 2048
-net.ipv4.tcp_synack_retries = 2
-net.ipv4.tcp_syn_retries = 5
-
-# Disable IP forwarding
-net.ipv4.ip_forward = 0
-
 # ===== IPv6 Network Hardening =====
+# Disable IPv6
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1
+
 # Disable source packet routing for IPv6
 net.ipv6.conf.all.accept_source_route = 0
 net.ipv6.conf.default.accept_source_route = 0
@@ -773,10 +776,6 @@ net.ipv6.conf.default.accept_source_route = 0
 # Disable ICMP redirects for IPv6
 net.ipv6.conf.all.accept_redirects = 0
 net.ipv6.conf.default.accept_redirects = 0
-
-# Disable IPv6 if not needed (optional - keep enabled for modern systems)
-# net.ipv6.conf.all.disable_ipv6 = 1
-# net.ipv6.conf.default.disable_ipv6 = 1
 EOF
 
     log_success "Wrote sysctl hardening to $sysctl_conf"
@@ -964,7 +963,7 @@ ensure_tmp_secure() {
     ls -ld /tmp /var/tmp > "$out" 2>/dev/null || true
     mount | grep -E "(/tmp|/var/tmp|/dev/shm)" >> "$out" 2>/dev/null || true
 
-    # Check sticky bit on /tmp
+    # Check sticky bit on /tmp and enforce safe permissions
     if [[ -d /tmp ]]; then
         if [[ $(stat -c %A /tmp) =~ ^.t ]]; then
             echo "/tmp has sticky bit set" >> "$out"
@@ -972,6 +971,39 @@ ensure_tmp_secure() {
         else
             echo "/tmp MISSING sticky bit" >> "$out"
             log_warning "/tmp is missing the sticky bit"
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log "(dry-run) Would set sticky bit and secure permissions on /tmp and /var/tmp"
+            else
+                log "Setting sticky bit and secure permissions on /tmp and /var/tmp"
+                sudo chmod 1777 /tmp || log_warning "Failed to chmod /tmp"
+                sudo chmod 1777 /var/tmp || true
+                log_success "/tmp and /var/tmp updated to 1777 (sticky bit set)"
+            fi
+        fi
+    fi
+
+    # Ensure /dev/shm has noexec,nosuid,nodev where appropriate (safe by default)
+    if mount | grep -E "on /dev/shm .*tmpfs" >/dev/null 2>&1; then
+        if ! mount | grep -E "/dev/shm" | grep -q "noexec"; then
+            echo "/dev/shm missing recommended mount-options (noexec,nosuid,nodev)" >> "$out"
+            log_warning "/dev/shm missing recommended mount-options"
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log "(dry-run) Would add noexec,nosuid,nodev to /etc/fstab for /dev/shm and remount"
+            else
+                # Backup fstab and add a safe /dev/shm entry if not present
+                backup_file /etc/fstab || true
+                if ! grep -q "tmpfs\s*/dev/shm" /etc/fstab 2>/dev/null; then
+                    echo "tmpfs /dev/shm tmpfs defaults,noexec,nosuid,nodev 0 0" | sudo tee -a /etc/fstab > /dev/null
+                else
+                    # Attempt to safely modify the existing line
+                    sudo sed -i '/\s\/dev\/shm\s/ s/defaults\(,\)?/defaults,noexec,nosuid,nodev\1/' /etc/fstab || true
+                fi
+                sudo mount -o remount /dev/shm || log_warning "Remount of /dev/shm failed - check fstab"
+                log_success "/dev/shm configured with noexec,nosuid,nodev (remounted)"
+            fi
+        else
+            echo "/dev/shm appears to have proper mount options" >> "$out"
+            log_success "/dev/shm mount options look good"
         fi
     fi
 
@@ -5483,18 +5515,47 @@ detect_remove_netcat() {
     log "Detecting and removing netcat backdoors..."
     echo -e "${YELLOW}Netcat Backdoor Detection${NC}"
     
-    # Check for netcat processes
-    if pgrep -f "nc.traditional" >/dev/null 2>&1; then
+    # Check for netcat-related processes/binaries
+    local found_any="n"
+    if pgrep -f "nc\b|netcat\b" >/dev/null 2>&1; then
+        found_any="y"
+        log_warning "Found netcat-like process running"
+        # attempt to kill suspicious processes safely
+        sudo pkill -f "nc\b" || true
+    fi
+
+    # Check for netcat binaries
+    if which nc >/dev/null 2>&1 || which netcat >/dev/null 2>&1; then
+        found_any="y"
         log_warning "Found netcat process running"
         
         # Kill netcat process
         sudo pkill -f nc.traditional
         
-        # Check for netcat binary
-        if which nc.traditional >/dev/null 2>&1; then
-            sudo rm /usr/bin/nc.traditional
-            log_success "Removed netcat binary"
-        fi
+        # Remove package-installed netcat variants if present
+        local packages=("netcat-openbsd" "netcat-traditional" "netcat" "openbsd-netcat")
+        for pkg in "${packages[@]}"; do
+            if dpkg -l | awk '{print $2}' | grep -x "$pkg" >/dev/null 2>&1; then
+                log "Purging package: $pkg"
+                if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                    log "(dry-run) Would purge $pkg"
+                else
+                    sudo apt-get purge -y "$pkg" || log_warning "Failed to purge $pkg"
+                fi
+            fi
+        done
+
+        # If a netcat binary still exists in known paths, remove it
+        for f in /usr/bin/nc /usr/bin/netcat /bin/nc /bin/netcat /usr/sbin/nc.traditional; do
+            if [[ -f "$f" ]]; then
+                log "Found leftover netcat binary: $f"
+                if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                    log "(dry-run) Would remove $f"
+                else
+                    sudo rm -f "$f" || log_warning "Failed to remove $f"
+                fi
+            fi
+        done
         
         # Check crontab for netcat entries
         if grep -q "nc.traditional" /etc/crontab 2>/dev/null; then
@@ -5503,9 +5564,13 @@ detect_remove_netcat() {
             log_success "Removed netcat from crontab"
         fi
         
-        log_success "Netcat backdoor removed"
+        log_success "Netcat detection/cleanup complete"
     else
-        log "No netcat backdoor detected"
+        if [[ "$found_any" == "n" ]]; then
+            log "No netcat binaries or processes detected"
+        else
+            log "No netcat backdoor pattern matched, but manual investigation recommended"
+        fi
     fi
     
     # Check for listening ports
@@ -5954,12 +6019,19 @@ configure_clamav() {
     sudo apt update
     sudo apt install -y clamav clamav-daemon clamav-freshclam
     
-    # Update virus definitions
-    sudo freshclam
-    
-    # Configure ClamAV daemon
-    sudo systemctl enable clamav-daemon
-    sudo systemctl start clamav-daemon
+    # Update virus definitions and ensure the Freshclam updater service is enabled
+    if svc_exists clamav-freshclam; then
+        log "Updating ClamAV definitions (freshclam) and ensuring service is enabled..."
+        sudo systemctl enable --now clamav-freshclam || sudo freshclam || log_warning "freshclam update failed - continuing"
+    else
+        # Fallback: run freshclam manually if the service name differs
+        sudo freshclam || log_warning "freshclam update failed - continuing"
+    fi
+
+    # Ensure the ClamAV daemon is enabled and running
+    if svc_exists clamav-daemon; then
+        sudo systemctl enable --now clamav-daemon || log_warning "Could not enable/start clamav-daemon"
+    fi
     
     # Create daily scan script
     sudo tee /etc/cron.daily/clamav-scan > /dev/null << 'EOF'
@@ -5968,6 +6040,19 @@ clamscan -r /home --log=/var/log/clamav-scan.log --move=/var/quarantine
 EOF
     
     sudo chmod +x /etc/cron.daily/clamav-scan
+
+    # Ensure quarantine directory exists and has secure permissions
+    sudo mkdir -p /var/quarantine
+    sudo chown root:root /var/quarantine || true
+    sudo chmod 700 /var/quarantine || true
+
+    # Run a single quick scan to validate configuration (dry-run safe)
+    if [[ "$DRY_RUN_MODE" != "y" ]]; then
+        log "Running a quick ClamAV scan (this may take a moment)..."
+        sudo clamscan -r /home --log=/var/log/clamav-scan.log --move=/var/quarantine || log_warning "clamscan reported errors (check /var/log/clamav-scan.log)"
+    else
+        log "(dry-run) Would run an initial clamscan to validate installation"
+    fi
     log_success "ClamAV antivirus configured"
 }
 
@@ -6086,9 +6171,14 @@ disable_firewire_thunderbolt() {
     log "Disabling Firewire and Thunderbolt..."
     echo -e "${YELLOW}Disable Firewire & Thunderbolt Storage${NC}"
     
-    # Confirm with user
-    read -p "Disable Firewire and Thunderbolt (removes kernel modules)? [Y/n]: " resp
-    resp=${resp:-Y}
+    # If config says to disable or script is in auto-mode, proceed without prompting
+    if [[ "${DISABLE_FIREWIRE,,}" == "yes" || "$AUTO_MODE" == "y" ]]; then
+        resp=Y
+    else
+        read -p "Disable Firewire and Thunderbolt (removes kernel modules)? [Y/n]: " resp
+        resp=${resp:-Y}
+    fi
+
     if [[ ! "$resp" =~ ^[Yy] ]]; then
         log "Skipping Firewire/Thunderbolt disable"
         return 0
@@ -6122,8 +6212,12 @@ disable_firewire_thunderbolt() {
     fi
     
     # Prevent hotplug (additional protection)
-    echo "install firewire_core /bin/true" | sudo tee -a "$modprobe_dir/firewire.conf" > /dev/null
-    echo "install thunderbolt /bin/true" | sudo tee -a "$modprobe_dir/thunderbolt.conf" > /dev/null
+    if [[ "$DISABLE_FIREWIRE" == "yes" || "$AUTO_MODE" == "y" ]]; then
+        echo "install firewire_core /bin/true" | sudo tee -a "$modprobe_dir/firewire.conf" > /dev/null
+    fi
+    if [[ "$DISABLE_THUNDERBOLT" == "yes" || "$AUTO_MODE" == "y" ]]; then
+        echo "install thunderbolt /bin/true" | sudo tee -a "$modprobe_dir/thunderbolt.conf" > /dev/null
+    fi
     
     log_success "Firewire and Thunderbolt disabled (requires reboot to take effect)"
     add_points "disable_firewire_thunderbolt" 3 || true
@@ -6137,9 +6231,14 @@ disable_ipv6_comprehensive() {
     log "Disabling IPv6..."
     echo -e "${YELLOW}Disable IPv6 (if not required)${NC}"
     
-    # Confirm with user
-    read -p "Disable IPv6 on this system? [y/N]: " resp
-    resp=${resp:-N}
+    # If config or auto-mode indicates disabling IPv6, skip the interactive prompt
+    if [[ "${DISABLE_IPV6,,}" == "yes" || "$AUTO_MODE" == "y" ]]; then
+        resp=Y
+    else
+        read -p "Disable IPv6 on this system? [y/N]: " resp
+        resp=${resp:-N}
+    fi
+
     if [[ ! "$resp" =~ ^[Yy] ]]; then
         log "Skipping IPv6 disable"
         return 0
