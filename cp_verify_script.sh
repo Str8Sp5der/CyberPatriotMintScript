@@ -91,6 +91,156 @@ else
 fi
 echo ""
 
+# 15. CLAMAV / FRESHCLAM
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "15. CLAMAV / FRESHCLAM STATUS"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+clamscan_bin=$(command -v clamscan 2>/dev/null || true)
+clamdaemon=$(systemctl list-units --type=service --state=active | grep -E "clamav|freshclam" || true)
+if [[ -n "$clamscan_bin" ]]; then
+    echo -e "  ${GREEN}✓ clamscan present: $clamscan_bin${NC}"
+    mark_pass
+else
+    echo -e "  ${YELLOW}⚠ clamscan not installed${NC}"
+    add_issue "clamscan (ClamAV) not installed"
+fi
+
+if echo "$clamdaemon" | grep -qi "freshclam"; then
+    echo -e "  ${GREEN}✓ freshclam service active${NC}"
+    mark_pass
+else
+    echo -e "  ${YELLOW}⚠ freshclam service not active or missing${NC}"
+    add_issue "freshclam service not active/enabled"
+fi
+
+if [[ -d /var/quarantine ]]; then
+    echo -e "  ${GREEN}✓ /var/quarantine exists${NC}"
+    mark_pass
+else
+    echo -e "  ${YELLOW}⚠ /var/quarantine missing (used by scheduled clamscan)${NC}"
+    add_issue "/var/quarantine not found (clamav quarantine directory)"
+fi
+echo ""
+
+# 16. NETCAT / NC ABSENCE (should be removed)
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "16. NETCAT / NC CHECK"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+netcat_pkgs=(netcat netcat-openbsd netcat-traditional nc)
+found_nc=0
+for p in "${netcat_pkgs[@]}"; do
+    if dpkg -l 2>/dev/null | grep -q "^ii.*$p"; then
+        echo -e "  ${RED}✗ Prohibited package installed: $p${NC}"
+        add_issue "Netcat package installed: $p"
+        found_nc=1
+    fi
+done
+
+# Also look for leftover binaries
+for bin in /bin/nc /usr/bin/nc /sbin/nc /usr/local/bin/nc /bin/netcat /usr/bin/netcat; do
+    if [[ -x "$bin" ]]; then
+        echo -e "  ${RED}✗ Netcat binary present: $bin${NC}"
+        add_issue "Netcat binary present: $bin"
+        found_nc=1
+    fi
+done
+
+if [[ $found_nc -eq 0 ]]; then
+    echo -e "  ${GREEN}✓ netcat not found (good)${NC}"
+    mark_pass
+fi
+echo ""
+
+# 17. /tmp AND /dev/shm HARDENING
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "17. /tmp and /dev/shm hardening"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+tmp_perm=$(stat -c '%a' /tmp 2>/dev/null || true)
+vartmp_perm=$(stat -c '%a' /var/tmp 2>/dev/null || true)
+if [[ "$tmp_perm" == "1777" ]]; then
+    echo -e "  ${GREEN}✓ /tmp has sticky bit (1777)${NC}"
+    mark_pass
+else
+    echo -e "  ${RED}✗ /tmp perms = ${tmp_perm:-MISSING} (expected 1777)${NC}"
+    add_issue "/tmp does not have sticky bit / correct perms"
+fi
+if [[ -n "$vartmp_perm" && "$vartmp_perm" == "1777" ]]; then
+    echo -e "  ${GREEN}✓ /var/tmp has sticky bit (1777)${NC}"
+    mark_pass
+else
+    echo -e "  ${YELLOW}⚠ /var/tmp perms = ${vartmp_perm:-MISSING} (expected 1777)${NC}"
+    add_issue "/var/tmp does not have sticky bit / correct perms"
+fi
+
+# Check /dev/shm mount options for nosuid,nodev,noexec (recommended)
+shm_opts=$(grep -E "\b/dev/shm\b" /proc/mounts 2>/dev/null | awk '{print $4}' || true)
+if [[ -n "$shm_opts" && "$shm_opts" == *"noexec"* && "$shm_opts" == *"nosuid"* && "$shm_opts" == *"nodev"* ]]; then
+    echo -e "  ${GREEN}✓ /dev/shm mounted with noexec,nosuid,nodev${NC}"
+    mark_pass
+else
+    echo -e "  ${YELLOW}⚠ /dev/shm mount options: ${shm_opts:-none} (recommended noexec,nosuid,nodev)${NC}"
+    add_issue "/dev/shm not mounted with recommended options"
+fi
+echo ""
+
+# 18. IPV6 HARDENING (sysctl)
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "18. IPV6 sysctl hardening"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+ipv6_checks=("net.ipv6.conf.all.disable_ipv6=1" "net.ipv6.conf.default.disable_ipv6=1" "net.ipv6.conf.lo.disable_ipv6=1" "net.ipv6.conf.all.accept_ra=0" "net.ipv6.conf.default.accept_ra=0")
+ipv6_ok=0
+for c in "${ipv6_checks[@]}"; do
+    key=${c%%=*}
+    want=${c#*=}
+    val=$(sudo sysctl -n "$key" 2>/dev/null || echo "")
+    if [[ "$val" == "$want" ]]; then
+        ((ipv6_ok++))
+    else
+        echo -e "  ${YELLOW}⚠ $key = ${val:-MISSING} (expected $want)${NC}"
+        add_issue "IPv6 sysctl $key not set to $want"
+    fi
+done
+if (( ipv6_ok == ${#ipv6_checks[@]} )); then
+    echo -e "  ${GREEN}✓ IPv6 sysctl hardening appears correct${NC}"
+    mark_pass
+fi
+echo ""
+
+# 19. FIREWIRE / THUNDERBOLT BLACKLISTS
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "19. FIREWIRE / THUNDERBOLT MODULE BLACKLIST CHECK"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+disable_patterns=("firewire" "ohci1394" "firewire_ohci" "tifm_core" "thunderbolt" "thunderbolt_bus")
+found_fw=0
+for pat in "${disable_patterns[@]}"; do
+    if grep -R -I --line-number -E "${pat}" /etc/modprobe.d 2>/dev/null >/dev/null; then
+        echo -e "  ${GREEN}✓ Found disabling/blacklist pattern for ${pat} in /etc/modprobe.d${NC}"
+        mark_pass
+        found_fw=1
+    fi
+done
+if [[ $found_fw -eq 0 ]]; then
+    echo -e "  ${YELLOW}⚠ No modprobe blacklist/configs detected for FireWire/Thunderbolt modules${NC}"
+    add_issue "No modprobe blacklist found for FireWire/Thunderbolt" 
+fi
+echo ""
+
+# 20. APT SOURCES (cyberpatriot file)
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+echo "20. CYBERPATRIOT APT SOURCES FILE"
+echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+apt_target="/etc/apt/sources.list.d/cyberpatriot-sources.list"
+if [[ -f "$apt_target" ]]; then
+    echo -e "  ${GREEN}✓ Found $apt_target${NC}"
+    mark_pass
+    # Print a brief summary of its deb lines
+    grep -E "^deb\s+" "$apt_target" 2>/dev/null | sed -n '1,10p' || true
+else
+    echo -e "  ${YELLOW}⚠ $apt_target not present (the script may not have added apt sources)${NC}"
+    add_issue "cyberpatriot apt sources file missing: $apt_target"
+fi
+echo ""
+
 # 4. SSH ROOT LOGIN
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 echo "4. SSH ROOT LOGIN"
