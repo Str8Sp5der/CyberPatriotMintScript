@@ -3741,10 +3741,15 @@ autologin-user=
 greeter-hide-users=true
 
 # Show manual hostname entry (optional)
-# greeter-show-hostname=true
+greeter-show-hostname=true
 
 # Additional session settings
 session-wrapper=/etc/X11/Xsession
+
+Greeter-allow-guest=false
+
+Greeter-show-manual-login=true
+
 LIGHTDM_EOF
         
         if [[ $? -eq 0 ]]; then
@@ -3813,12 +3818,18 @@ EOF
     local warn_age=${PASSWORD_WARN_AGE:-7}
     local min_len=${MIN_PASSWORD_LENGTH:-12}
 
-    sudo sed -i "/^PASS_MAX_DAYS/c\PASS_MAX_DAYS   $max_days" /etc/login.defs 2>/dev/null || echo "PASS_MAX_DAYS   $max_days" | sudo tee -a /etc/login.defs >/dev/null
-    sudo sed -i "/^PASS_MIN_DAYS/c\PASS_MIN_DAYS   $min_days" /etc/login.defs 2>/dev/null || echo "PASS_MIN_DAYS   $min_days" | sudo tee -a /etc/login.defs >/dev/null
-    sudo sed -i "/^PASS_WARN_AGE/c\PASS_WARN_AGE   $warn_age" /etc/login.defs 2>/dev/null || echo "PASS_WARN_AGE   $warn_age" | sudo tee -a /etc/login.defs >/dev/null
-    sudo sed -i "/^PASS_MIN_LEN/c\PASS_MIN_LEN    $min_len" /etc/login.defs 2>/dev/null || echo "PASS_MIN_LEN    $min_len" | sudo tee -a /etc/login.defs >/dev/null
+        sudo sed -i "/^PASS_MAX_DAYS/c\PASS_MAX_DAYS   $max_days" /etc/login.defs 2>/dev/null || echo "PASS_MAX_DAYS   $max_days" | sudo tee -a /etc/login.defs >/dev/null
+        sudo sed -i "/^PASS_MIN_DAYS/c\PASS_MIN_DAYS   $min_days" /etc/login.defs 2>/dev/null || echo "PASS_MIN_DAYS   $min_days" | sudo tee -a /etc/login.defs >/dev/null
+        sudo sed -i "/^PASS_WARN_AGE/c\PASS_WARN_AGE   $warn_age" /etc/login.defs 2>/dev/null || echo "PASS_WARN_AGE   $warn_age" | sudo tee -a /etc/login.defs >/dev/null
+        sudo sed -i "/^PASS_MIN_LEN/c\PASS_MIN_LEN    $min_len" /etc/login.defs 2>/dev/null || echo "PASS_MIN_LEN    $min_len" | sudo tee -a /etc/login.defs >/dev/null
 
-    # Record that we did not touch PAM files here
+        # Enable enhanced logging and security auditing in login.defs
+        sudo sed -i "/^FAILLOG_ENAB/c\FAILLOG_ENAB yes" /etc/login.defs 2>/dev/null || echo "FAILLOG_ENAB yes" | sudo tee -a /etc/login.defs >/dev/null
+        sudo sed -i "/^LOG_UNKFAIL_ENAB/c\LOG_UNKFAIL_ENAB yes" /etc/login.defs 2>/dev/null || echo "LOG_UNKFAIL_ENAB yes" | sudo tee -a /etc/login.defs >/dev/null
+        sudo sed -i "/^SYSLOG_SU_ENAB/c\SYSLOG_SU_ENAB yes" /etc/login.defs 2>/dev/null || echo "SYSLOG_SU_ENAB yes" | sudo tee -a /etc/login.defs >/dev/null
+        sudo sed -i "/^SYSLOG_SG_ENAB/c\SYSLOG_SG_ENAB yes" /etc/login.defs 2>/dev/null || echo "SYSLOG_SG_ENAB yes" | sudo tee -a /etc/login.defs >/dev/null
+
+        # Record that we did not touch PAM files here
     log_warning "Note: PAM configuration (e.g. /etc/pam.d/*) was NOT modified by this routine."
     log_warning "If account lockout is required, use 'configure_account_lockout' (which uses fail2ban) or configure PAM manually."
 
@@ -4822,11 +4833,14 @@ configure_ssh() {
     sudo cp /etc/ssh/sshd_config "$tmp" || { log_error "Could not copy sshd_config to temp"; rm -f "$tmp"; return 1; }
 
     # Basic security settings (operate on temp file as unprivileged user then validate)
+    sed -i 's/^#*\s*LoginGraceTime.*/LoginGraceTime 60/Ig' "$tmp" || true
     sed -i 's/^#*\s*PermitRootLogin.*/PermitRootLogin no/Ig' "$tmp" || true
     sed -i 's/^#*\s*Protocol.*/Protocol 2/Ig' "$tmp" || true
     sed -i 's/^#*\s*PermitEmptyPasswords.*/PermitEmptyPasswords no/Ig' "$tmp" || true
     sed -i 's/^#*\s*PasswordAuthentication.*/PasswordAuthentication yes/Ig' "$tmp" || true
     sed -i 's/^#*\s*X11Forwarding.*/X11Forwarding no/Ig' "$tmp" || true
+    sed -i 's/^#*\s*UsePAM.*/UsePAM yes/Ig' "$tmp" || true
+    sed -i 's/^#*\s*UsePrivilegeSeparation.*/UsePrivilegeSeparation yes/Ig' "$tmp" || true
 
     # Timeouts and connection settings
     sed -i 's/^#*\s*LoginGraceTime.*/LoginGraceTime 60/Ig' "$tmp" || true
