@@ -1,0 +1,39 @@
+name: CI — Shell lint & tests
+
+on:
+  push:
+    branches: [ main, Mint ]
+  pull_request:
+    branches: [ main, Mint ]
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up shell environment
+        run: |
+          echo "Using bash: $(bash --version | head -n1)"
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y shellcheck
+
+      - name: Shell syntax checks (bash -n)
+        run: |
+          bash -n CyberPatriot_Hardening.sh
+          bash -n test_apt_dryrun.sh
+
+      - name: Run shellcheck linter
+        run: |
+          shellcheck CyberPatriot_Hardening.sh || true
+          shellcheck test_apt_dryrun.sh || true
+
+      - name: Run apt dry-run tests
+        run: |
+          # Ensure test is executable and run the test harness (it uses a sandbox target)
+          chmod +x test_apt_dryrun.sh || true
+          bash ./test_apt_dryrun.sh

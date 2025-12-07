@@ -1,0 +1,75 @@
+name: Validate shell scripts
+
+on:
+  push:
+    branches: [ '**' ]
+  pull_request:
+    branches: [ '**' ]
+
+jobs:
+  shell-lint:
+    name: Shell script validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install validators
+        run: |
+          sudo apt-get update -y
+          # shellcheck is required; shfmt is optional (best-effort)
+          sudo apt-get install -y shellcheck shfmt || true
+
+      - name: Find shell scripts
+        id: find
+        run: |
+          # Look for tracked shell scripts in repository
+          SCRIPTS=$(git ls-files -- '*.sh' || true)
+          echo "scripts<<EOF" >> $GITHUB_OUTPUT
+          echo "$SCRIPTS" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+
+      - name: Run syntax check, CRLF check and shellcheck
+        if: steps.find.outputs.scripts != ''
+        run: |
+          set -euo pipefail
+          echo "Validating scripts:"; echo "${{ steps.find.outputs.scripts }}"
+          for f in ${{ steps.find.outputs.scripts }}; do
+            # Ignore files that are intentionally generated or in backups/reverts
+            case "$f" in
+              backups/*|reverts/*) echo "Skipping $f"; continue ;; 
+            esac
+
+            echo "--- Checking $f ---"
+
+            # Syntax check with bash
+            echo "* bash -n $f"
+            bash -n "$f"
+
+            # CRLF check - fail if CRLF present
+            if grep -q $'\r' "$f"; then
+              echo "ERROR: Found CRLF line endings in $f. Convert to LF (dos2unix)."
+              exit 1
+            fi
+
+            # Run shellcheck (allow missing shellcheck to be handled by apt-get step)
+            if command -v shellcheck >/dev/null 2>&1; then
+              echo "* shellcheck $f"
+              shellcheck -x "$f"
+            else
+              echo "warning: shellcheck not installed; skipping shellcheck for $f"
+            fi
+
+            # Optional shfmt diff (non-destructive check)
+            if command -v shfmt >/dev/null 2>&1; then
+              echo "* shfmt -d $f"
+              shfmt -d "$f" || true
+            else
+              echo "notice: shfmt not installed; skipping shfmt check for $f"
+            fi
+
+          done
+
+      - name: No scripts found
+        if: steps.find.outputs.scripts == ''
+        run: echo "No tracked .sh files found to validate."

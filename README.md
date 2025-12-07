@@ -1,65 +1,111 @@
-# CyberPatriot Linux Mint Hardening Master Script - Enhanced Edition
+# CyberPatriot Linux Mint Hardening — Enhanced Edition
 
-## Overview
-This is a comprehensive system hardening script designed specifically for the AFA CyberPatriot competition. The script automates all essential security hardening tasks based on the CyberPatriot Ubuntu 22 Training Image Answer Key, plus additional advanced security measures for maximum protection.
+A focused and safe hardening toolkit designed for the AFA CyberPatriot competition and derived Linux Mint / Ubuntu systems. This repository contains:
 
-## 🆕 Version 6.0 - New Features
+- CyberPatriot_Hardening.sh — the main hardening script (conservative defaults + advanced options)
+- cp_verify_script.sh — a verification helper that checks the system for applied protections
+- test_apt_dryrun.sh — dry-run tests for apt sources handling
+- .github/workflows/ci.yml — CI checks (syntax, shellcheck, dry-run test)
 
-### Competition Optimization:
-- **Automated Scoring System** - Real-time point tracking and penalties monitoring
-- **Competition Timer** - 6-hour countdown with alerts
-- **Profile System** - Pre-configured competition profiles (Training, Aggressive)
-- **README Parser** - Automatic extraction of requirements from competition README
-- **Configuration Wizard** - Interactive setup on first run
-- **Revert System** - Undo specific hardening changes if needed
+Status: actively maintained — the script aims to be safe for competition VMs (avoid irreversible PAM/lockout changes by default) and provides revert helpers/backups.
 
-### Advanced Security Capabilities:
-- **AppArmor Mandatory Access Controls** - Restricts program capabilities
-- **Auditd File Integrity Monitoring** - Comprehensive system call monitoring
-- **USB Device Restrictions** - Prevents unauthorized USB access
-- **Enhanced Password Policies** - Advanced complexity requirements
-- **Intrusion Detection System (AIDE)** - File integrity monitoring
-- **Secure Boot Configuration** - Enhanced boot security
-- **Advanced Logging & Monitoring** - Fail2ban, logwatch, rkhunter
-- **Enhanced Network Security** - Advanced firewall rules and protection
+---
 
-## Features
+## Quick start (safe workflow)
 
-### 🔍 Forensics Analysis
-- Base64 decoding analysis
-- Prohibited file detection (MP3, media files)
-- File system analysis tools
+1. Make the script executable and inspect it locally:
 
-### 👥 User Management
-- Remove unauthorized users
-# CyberPatriot Hardening — Minimal README
+```bash
+chmod +x CyberPatriot_Hardening.sh
+less CyberPatriot_Hardening.sh
+```
 
-Purpose
-- A focused, safe hardening script for Linux Mint / Ubuntu variants used in CyberPatriot competitions. The active script is `CyberPatriot_Hardening.sh`.
+2. Run in DRY-RUN first to see planned changes (recommended):
 
-Quick start
-1. Make executable: `chmod +x CyberPatriot_Hardening.sh`
-2. Run interactively: `./CyberPatriot_Hardening.sh`
+```bash
+./CyberPatriot_Hardening.sh --dry-run
+```
 
-What the script does (short)
-- Applies conservative password policies via `/etc/login.defs` and `/etc/security/pwquality.conf`.
-- Enables automatic security updates (unattended-upgrades) and safe apt sources handling.
-- Uses `fail2ban` for SSH lockout rules instead of making automated PAM changes.
-- Creates timestamped backups before modifying files and provides revert helpers.
+3. When comfortable, run interactively or with --auto on a VM or snapshot:
 
-Backups & archives
-- Backups are saved to the repository `backups/` folder (referenced in-script as `$BACKUP_DIR`).
-- Older, detailed docs have been archived to `archive/docs/` to reduce clutter.
+```bash
+# Interactive (guided)
+./CyberPatriot_Hardening.sh
 
-Safety notes
-- The script avoids automated PAM edits by default to reduce lockout risk. Advanced PAM helpers remain available for manual use.
-- Always test changes in a VM before running on a production or competition machine.
+# Non-interactive (auto mode) — honours conservative defaults
+sudo ./CyberPatriot_Hardening.sh --auto
+```
 
-Where to find more
-- Active implementation and inline help: `CyberPatriot_Hardening.sh`
-- Archived detailed docs: `archive/docs/`
+4. Verify results with the verification helper (safe, read-only checks):
 
-Support
-- Check `cyberpatriot_hardening.log` after runs for details.
+```bash
+chmod +x cp_verify_script.sh
+sudo bash ./cp_verify_script.sh
+```
 
-Last updated: November 2025
+---
+
+## What this repository enforces (high level)
+
+- Safe, idempotent changes: backups are created and changes are designed to be reversible.
+- DRY-RUN support for most operations to preview actions without applying them.
+- Distro-aware: special handling to remain compatible with Linux Mint and Ubuntu derivatives.
+- Focus areas: password policy, SSH hardening, apt sources & unattended-upgrades, sysctl/kernel network hardening, AppArmor, auditd, malware detection integration (ClamAV), device/module blacklisting, and file permission hygiene.
+
+---
+
+## Tests & CI
+
+This repository includes a GitHub Actions workflow that performs the following on push/PR:
+
+- shell syntax checks (bash -n) for `CyberPatriot_Hardening.sh` and `test_apt_dryrun.sh`
+- runs `shellcheck` on the scripts
+- executes `test_apt_dryrun.sh` (safe — uses sandbox target and DRY_RUN)
+
+To run the dry-run test locally:
+
+```bash
+bash ./test_apt_dryrun.sh
+```
+
+---
+
+## Contributing
+
+Contributions are welcome. Suggested best practices:
+
+- Open issues for bug reports or feature requests.
+- Provide small PRs that change one thing at a time.
+- Include reproducible steps and tests when proposing code changes.
+
+If you're adding checks or hardening logic, prefer a non-destructive default (DRY_RUN) and add a verification test in `test_apt_dryrun.sh` or new test scripts under the repo.
+
+### Enabling local git pre-commit hooks
+
+This repo includes a convenience pre-commit hook in `.githooks/pre-commit` (it runs `scripts/validate_script.sh` on staged `.sh` files and will call `shellcheck`/`shfmt` if available).
+
+To enable hooks for your local clone run:
+
+```bash
+git config core.hooksPath .githooks
+chmod +x .githooks/pre-commit
+```
+
+Now staged shell scripts will be validated before commit.
+
+---
+
+## Safety & recommendations
+
+- Always test on a VM or snapshot — this script modifies system configuration and services.
+- Keep a backup/snapshot before running in non-dry-run mode.
+- Use `--dry-run` to preview actions and the `cp_verify_script.sh` to validate results.
+
+---
+
+If you'd like, I can:
+
+- Add `cp_verify_script.sh` to CI so PRs validate verification checks too.
+- Add a safe non-dry-run sandbox test that validates backups and atomic writes inside `/tmp`.
+
+Last updated: 2025-12-05

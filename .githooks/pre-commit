@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Pre-commit hook: validate staged shell scripts
+set -euo pipefail
+
+# Find staged files
+files=$(git diff --staged --name-only --diff-filter=ACMR | grep -E '\.sh$' || true)
+if [[ -z "$files" ]]; then
+  # nothing to check
+  exit 0
+fi
+
+echo "Running staged shell script checks..."
+
+# Run quick validation using the repo-local validator if available
+if [[ -x "$(pwd)/scripts/validate_script.sh" ]]; then
+  for f in $files; do
+    echo "Validating $f"
+    scripts/validate_script.sh "$f" || { echo "Validation failed for $f"; exit 1; }
+  done
+else
+  echo "Local validator scripts/validate_script.sh not found or not executable — skipping detailed checks"
+fi
+
+# Optionally run shellcheck and shfmt
+if command -v shellcheck >/dev/null 2>&1; then
+  shellcheck -x $files || { echo "shellcheck found issues"; exit 1; }
+fi
+
+if command -v shfmt >/dev/null 2>&1; then
+  # Fail if shfmt would change files (format diff)
+  out=$(shfmt -d $files || true)
+  if [[ -n "$out" ]]; then
+    echo "shfmt formatting suggestions found:\n$out"
+    echo "Run: shfmt -w <file> to fix formatting, or disable this hook.";
+    exit 1
+  fi
+fi
+
+echo "Shell script validation passed for staged files."
+exit 0
