@@ -10,7 +10,7 @@
 # =============================================================================
 # CyberPatriot Linux Mint Hardening Master Script
 # AFA CyberPatriot Competition - Expert Edition
-# =============================================================================
+
 # Author: AI Assistant
 # Version: 3.3 Enhanced
 # Description: Comprehensive system hardening script for Linux Mint systems
@@ -152,11 +152,31 @@ PASSWORD_WARN_AGE="7"
 PASSWORD_HISTORY="5"
 PASSWORD_COMPLEXITY="y"
 
+# Default per-user process limit (soft/hard nproc). Leave blank for system defaults.
+NPROC_LIMIT="2500"
+
+# Scenario-specific helpers (Option B): space-separated lists driven by configuration
+# Format examples (set in config or profiles):
+# SCENARIO_USERS="alice:users,/bin/bash bob:developers,/bin/bash"
+# SCENARIO_REMOVE_USERS="tempuser guest"
+# SCENARIO_ADMINS="teamlead opsadmin"
+# SCENARIO_SSH_ALLOWED_USERS="alice bob teamlead"
+# SCENARIO_INSTALL_PACKAGES="htop nmap"
+SCENARIO_USERS=""
+SCENARIO_REMOVE_USERS=""
+SCENARIO_ADMINS=""
+SCENARIO_SSH_ALLOWED_USERS=""
+SCENARIO_INSTALL_PACKAGES=""
+
 # Firewall defaults (y/n normalized by validate_config)
 UFW_ALLOW_SSH="y"
 UFW_ALLOW_HTTP="n"
 UFW_ALLOW_HTTPS="n"
 DISABLE_FIREFOX_ACCOUNTS="n"
+
+# Default umask and session timeout (seconds)
+UMASK_DEFAULT="027"
+SESSION_TIMEOUT=300
 
 # README / auto-detect variables
 AUTHORIZED_ADMINS=""
@@ -1474,6 +1494,18 @@ PASSWORD_HISTORY=5
 PASSWORD_MAX_AGE=90
 PASSWORD_MIN_AGE=2
 PASSWORD_WARN_AGE=7
+NPROC_LIMIT=2500
+
+# Default umask for interactive sessions and default idle session timeout (seconds)
+UMASK_DEFAULT=027
+SESSION_TIMEOUT=300
+
+# Scenario-specific helpers - empty by default (set in profiles)
+SCENARIO_USERS=""
+SCENARIO_REMOVE_USERS=""
+SCENARIO_ADMINS=""
+SCENARIO_SSH_ALLOWED_USERS=""
+SCENARIO_INSTALL_PACKAGES=""
 
 # =============================================================================
 # NETWORK SECURITY SETTINGS
@@ -1501,7 +1533,7 @@ CRITICAL_SERVICES="ssh sshd systemd NetworkManager"
 # PROHIBITED CONTENT SETTINGS
 # =============================================================================
 PROHIBITED_EXTENSIONS="*.mp3 *.mp4 *.avi *.mov *.wmv *.flac *.ogg *.wav"
-PROHIBITED_SOFTWARE="aisleriot gnome-games gnome-mahjongg gnome-sudoku quadrapassel freeciv"
+PROHIBITED_SOFTWARE="aisleriot gnome-games gnome-mahjongg gnome-sudoku quadrapassel freeciv nmap wireshark john hydra netcat nc telnet ophcrack snort"
 REQUIRED_SOFTWARE="firefox thunderbird x2go ssh"
 
 # =============================================================================
@@ -1701,6 +1733,12 @@ NON_ADMIN_USERS="hamlet alice bob"
 REQUIRED_GROUPS="pioneers"
 PROHIBITED_SOFTWARE="aisleriot gnome-games gnome-mahjongg gnome-sudoku quadrapassel"
 PROHIBITED_EXTENSIONS="*.mp3 *.mp4 *.avi *.mov *.wmv *.flac *.ogg"
+# Scenario-specific example settings for training usage
+SCENARIO_USERS="trainee1:users,/bin/bash trainee2:developers,/bin/bash"
+SCENARIO_REMOVE_USERS="tempuser guest"
+SCENARIO_ADMINS="opsadmin"
+SCENARIO_SSH_ALLOWED_USERS="opsadmin trainee1"
+SCENARIO_INSTALL_PACKAGES="htop"
 SERVICES_TO_DISABLE="nginx apache2 vsftpd telnet rsh-server"
 CRITICAL_SERVICES="ssh sshd systemd-networkd NetworkManager"
 MIN_PASSWORD_LENGTH="10"
@@ -1738,7 +1776,7 @@ EOF
 UNAUTHORIZED_USERS="guest test temp backup operator games ftpuser www-data nobody"
 NON_ADMIN_USERS=""
 REQUIRED_GROUPS=""
-PROHIBITED_SOFTWARE="aisleriot gnome-games gnome-mahjongg gnome-sudoku quadrapassel gnome-mines freeciv nmap wireshark john hydra netcat nc telnet"
+    PROHIBITED_SOFTWARE="aisleriot gnome-games gnome-mahjongg gnome-sudoku quadrapassel gnome-mines freeciv nmap wireshark john hydra netcat nc telnet ophcrack snort"
 PROHIBITED_EXTENSIONS="*.mp3 *.mp4 *.avi *.mov *.wmv *.flac *.ogg *.wav *.mkv *.flv *.exe *.bat *.sh.bak"
 SERVICES_TO_DISABLE="nginx apache2 vsftpd proftpd telnet rsh-server talk ntalk finger avahi-daemon cups bluetooth"
 CRITICAL_SERVICES="ssh sshd"
@@ -2478,6 +2516,20 @@ MIN_PASSWORD_LENGTH="$MIN_PASSWORD_LENGTH"
 PASSWORD_COMPLEXITY="$PASSWORD_COMPLEXITY"
 PASSWORD_HISTORY="$PASSWORD_HISTORY"
 
+# Per-user process limit
+NPROC_LIMIT="$NPROC_LIMIT"
+
+# Default umask and session timeout
+UMASK_DEFAULT="$UMASK_DEFAULT"
+SESSION_TIMEOUT="$SESSION_TIMEOUT"
+
+# Scenario helpers
+SCENARIO_USERS="$SCENARIO_USERS"
+SCENARIO_REMOVE_USERS="$SCENARIO_REMOVE_USERS"
+SCENARIO_ADMINS="$SCENARIO_ADMINS"
+SCENARIO_SSH_ALLOWED_USERS="$SCENARIO_SSH_ALLOWED_USERS"
+SCENARIO_INSTALL_PACKAGES="$SCENARIO_INSTALL_PACKAGES"
+
 # Password aging policies
 PASSWORD_MAX_AGE="$PASSWORD_MAX_AGE"
 PASSWORD_MIN_AGE="$PASSWORD_MIN_AGE"
@@ -2949,7 +3001,8 @@ revert_menu() {
         echo -e "${GREEN}8.${NC}  Revert Auditd Configuration"
         echo -e "${GREEN}9.${NC}  Verify PAM Integrity"
         echo -e "${GREEN}10.${NC} Revert All Changes"
-        echo -e "${GREEN}11.${NC} Back to Main Menu"
+        echo -e "${GREEN}11.${NC} Revert Scenario Changes"
+        echo -e "${GREEN}12.${NC} Back to Main Menu"
         echo
         read -r -p "Select option: " choice
         
@@ -2964,7 +3017,8 @@ revert_menu() {
             8) revert_auditd_config ;;
             9) verify_pam_integrity ;;
             10) revert_all_changes ;;
-            11) break ;;
+            11) revert_scenario_changes ;;
+            12) break ;;
             *) log_error "Invalid option" ;;
         esac
         
@@ -3293,6 +3347,112 @@ revert_all_changes() {
     return 0
 }
 
+# Revert scenario-driven changes (best-effort, conservative)
+revert_scenario_changes() {
+    echo -e "${YELLOW}Revert scenario-driven changes${NC}"
+    if [[ -z "$SCENARIO_USERS" && -z "$SCENARIO_REMOVE_USERS" && -z "$SCENARIO_ADMINS" && -z "$SCENARIO_SSH_ALLOWED_USERS" && -z "$SCENARIO_INSTALL_PACKAGES" ]]; then
+        log "No scenario-specific configuration detected; nothing to do"
+        return 0
+    fi
+
+    read -r -p "Proceed with revert of scenario-driven changes? (y/N): " response
+    if [[ ! "$response" =~ ^[Yy]$ ]]; then
+        log "Cancelled revert_scenario_changes"
+        return 1
+    fi
+
+    # Helpful backups
+    backup_file /etc/passwd || true
+    backup_file /etc/group || true
+    backup_file /etc/shadow || true
+
+    # Restore/undo SCENARIO_ADMINS -> remove from sudo group
+    if [[ -n "$SCENARIO_ADMINS" ]]; then
+        for u in $SCENARIO_ADMINS; do
+            if id -u "$u" >/dev/null 2>&1; then
+                if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                    log_warning "DRY RUN: would remove '$u' from sudo group"
+                else
+                    log "Removing user '$u' from sudo group (if present)"
+                    sudo gpasswd -d "$u" sudo >/dev/null 2>&1 || true
+                fi
+            fi
+        done
+    fi
+
+    # For created or specified SCENARIO_USERS - we avoid force-deleting; default is to disable
+    if [[ -n "$SCENARIO_USERS" ]]; then
+        for entry in $SCENARIO_USERS; do
+            IFS=':' read -r user _junk _shell <<< "$entry"
+            user=${user:-}
+            if [[ -z "$user" ]]; then
+                continue
+            fi
+            if id -u "$user" >/dev/null 2>&1; then
+                if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                    log_warning "DRY RUN: would lock and set shell to /usr/sbin/nologin for '$user'"
+                else
+                    log "Locking and disabling user '$user' (conservative revert)"
+                    sudo passwd -l "$user" || true
+                    sudo chsh -s /usr/sbin/nologin "$user" || true
+                fi
+            else
+                log "User '$user' does not exist — nothing to revert for this user"
+            fi
+        done
+    fi
+
+    # For SCENARIO_REMOVE_USERS: attempt to enable/unlock them (best-effort)
+    if [[ -n "$SCENARIO_REMOVE_USERS" ]]; then
+        for u in $SCENARIO_REMOVE_USERS; do
+            if id -u "$u" >/dev/null 2>&1; then
+                if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                    log_warning "DRY RUN: would unlock and set shell to /bin/bash for '$u' (best-effort)"
+                else
+                    log "Attempting to restore user '$u' (unlock + set shell=/bin/bash)"
+                    sudo passwd -u "$u" >/dev/null 2>&1 || true
+                    sudo chsh -s /bin/bash "$u" >/dev/null 2>&1 || true
+                    sudo usermod -U "$u" >/dev/null 2>&1 || true
+                fi
+            else
+                log "User '$u' does not exist — skipping"
+            fi
+        done
+    fi
+
+    # Remove SSH AllowUsers drop-in if present
+    if [[ -n "$SCENARIO_SSH_ALLOWED_USERS" ]]; then
+        local dropin_file="/etc/ssh/sshd_config.d/60-cyberpatriot-allowusers.conf"
+        if [[ -f "$dropin_file" ]]; then
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log_warning "DRY RUN: would remove SSH drop-in $dropin_file"
+            else
+                backup_file "$dropin_file" || true
+                sudo rm -f "$dropin_file" || true
+                run_cmd sudo systemctl reload sshd || run_cmd sudo systemctl restart ssh || true
+                log_success "Removed SSH AllowUsers drop-in: $dropin_file"
+            fi
+        fi
+    fi
+
+    # Optionally offer to remove scenario-installed packages
+    if [[ -n "$SCENARIO_INSTALL_PACKAGES" ]]; then
+        read -r -p "Remove scenario-installed packages ($SCENARIO_INSTALL_PACKAGES)? (y/N): " resp2
+        if [[ "$resp2" =~ ^[Yy]$ ]]; then
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log_warning "DRY RUN: would apt-get remove: $SCENARIO_INSTALL_PACKAGES"
+            else
+                run_cmd sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y $SCENARIO_INSTALL_PACKAGES || true
+            fi
+        else
+            log "Skipping removal of scenario-installed packages"
+        fi
+    fi
+
+    log_success "revert_scenario_changes completed (best-effort). Review backups in $BACKUP_DIR if needed."
+    return 0
+}
+
 # =============================================================================
 # COMPREHENSIVE HARDENING FUNCTIONS
 # =============================================================================
@@ -3343,20 +3503,36 @@ execute_all_hardening() {
         echo -e "\n${CYAN}Step 2: User Management...${NC}"
         remove_unauthorized_users
         manage_admin_privileges
+        # Scenario-specific user manipulations (Option B)
+        create_scenario_users
+        promote_scenario_admins
+        remove_scenario_users
         change_weak_passwords
+        # Ensure non-interactive shells for system/service accounts where appropriate
+        enforce_system_account_shells
         
         echo -e "\n${CYAN}Step 3: PHASE 1 - Password Policies (Enhanced with PAM)...${NC}"
         set_password_policies
+        # Ensure modern password hashing method (SHA512) is enforced where supported
+        set_password_encryption_sha512
         configure_account_lockout
+        # Apply per-user process (nproc) limits if configured
+        ensure_nproc_limits
         
         echo -e "\n${CYAN}Step 4: PHASE 1 - Kernel Hardening (25+ sysctl parameters)...${NC}"
         configure_sysctl
+        # Provide optional TIME-WAIT protection tunables (safe defaults when supported)
+        enable_timewait_protection
         
         echo -e "\n${CYAN}Step 5: PHASE 1 - File Integrity Monitoring (Auditd)...${NC}"
         configure_auditd
         
         echo -e "\n${CYAN}Step 6: PHASE 2 - SSH Advanced Hardening...${NC}"
         configure_ssh_advanced
+        # If a custom SSH_PORT is configured, ensure it's applied to the final sshd_config
+        apply_ssh_port_from_config || log_warning "apply_ssh_port_from_config returned non-zero"
+        # Optionally restrict login to scenario-defined users
+        apply_ssh_allowed_users_from_config || log_warning "apply_ssh_allowed_users_from_config returned non-zero"
         
         echo -e "\n${CYAN}Step 7: PHASE 2 - Advanced Firewall Configuration...${NC}"
         configure_firewall_advanced
@@ -3370,6 +3546,7 @@ execute_all_hardening() {
         echo -e "\n${CYAN}Step 10: Network Security (Basic Firewall + SSH)...${NC}"
         configure_firewall
         configure_ssh
+        apply_ssh_port_from_config || log_warning "apply_ssh_port_from_config returned non-zero"
         
         echo -e "\n${CYAN}Step 11: File Permissions...${NC}"
         fix_file_permissions
@@ -3382,14 +3559,26 @@ execute_all_hardening() {
         echo -e "\n${CYAN}Step 12b: Mint-Specific Hardening (LightDM + Media Handling)...${NC}"
         harden_lightdm
         handle_media_files
+        # Attempt to enforce desktop timeout/lock where possible
+        configure_screen_lock_and_timeout
+        # Harden vsftpd if present (disable anonymous, enable TLS, passive ports, chroot)
+        harden_vsftpd
         
         echo -e "\n${CYAN}Step 13: System Updates...${NC}"
         configure_automatic_updates
         update_system
+        # Optionally install scenario-specific packages
+        install_scenario_packages
         
         echo -e "\n${CYAN}Step 14: Malware and Prohibited Content Removal...${NC}"
         remove_prohibited_files
         remove_prohibited_software
+        # Cleanup known suspicious artifacts and configurations
+        clean_malware_artifacts
+        clean_ld_preload_rootkits
+        remove_malicious_bash_aliases
+        # Remove suspicious apt source files and PPAs
+        remove_malicious_apt_sources
         detect_remove_netcat
         
         echo -e "\n${CYAN}Step 15: Advanced Security Features...${NC}"
@@ -3411,6 +3600,8 @@ execute_all_hardening() {
         harden_compiler_access
         disable_filesystems
         secure_cron
+        # Extra hygiene
+        ensure_swapfile_permissions
         
         log_success "Comprehensive PHASE 1 + PHASE 2 hardening completed!"
         echo -e "\n${GREEN}═══════════════════════════════════════════════════════════════${NC}"
@@ -3427,6 +3618,171 @@ execute_all_hardening() {
         read -r -p "Press Enter to continue..."
     else
         log "Comprehensive hardening cancelled by user"
+    fi
+}
+
+# Ensure system accounts (UID < 1000, except root) do not have interactive shells
+# Conservative approach: only change accounts whose home directory does not exist
+# or is /nonexistent and which currently have an interactive/login shell.
+enforce_system_account_shells() {
+    log "Checking system accounts for interactive shells..."
+
+    # Find system accounts (UID < 1000), exclude root
+    local IFS=$'\n'
+    local accounts
+    accounts=($(awk -F: '($3 < 1000 && $1 != "root") {print $1":"$6":"$7}' /etc/passwd))
+
+    if [[ ${#accounts[@]} -eq 0 ]]; then
+        log "No system accounts found to inspect"
+        return 0
+    fi
+
+    # Prepare a backup if not in dry-run
+    if [[ "$DRY_RUN_MODE" != "y" ]]; then
+        backup_file /etc/passwd || log_warning "Could not create backup of /etc/passwd"
+    fi
+
+    local changed=0
+    for entry in "${accounts[@]}"; do
+        local user home shell
+        user=$(printf '%s' "$entry" | cut -d: -f1)
+        home=$(printf '%s' "$entry" | cut -d: -f2)
+        shell=$(printf '%s' "$entry" | cut -d: -f3)
+
+        # Normalize shell path
+        shell=${shell:-/usr/sbin/nologin}
+
+        # If home doesn't exist or is /nonexistent and shell appears interactive, make it non-interactive
+        if [[ ! -d "$home" || "$home" == "/nonexistent" ]]; then
+            case "$shell" in
+                */nologin|*/false)
+                    log "Account $user already has non-interactive shell ($shell) — skipping"
+                    ;;
+                *)
+                    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                        log_warning "DRY RUN: would set shell for $user to /usr/sbin/nologin (current: $shell)"
+                    else
+                        sudo usermod -s /usr/sbin/nologin "$user" 2>/dev/null && { log_success "Set shell for $user to /usr/sbin/nologin"; changed=$((changed+1)); } || log_error "Failed to set shell for $user"
+                    fi
+                    ;;
+            esac
+        else
+            log "Skipping $user: home exists ($home) — leaving shell as $shell"
+        fi
+    done
+
+    if [[ $changed -gt 0 ]]; then
+        log_success "Updated shells for $changed system accounts"
+    else
+        log "No system account shells required changing"
+    fi
+
+    return 0
+}
+
+# Ensure /etc/login.defs sets ENCRYPT_METHOD SHA512 (conservative-safe change)
+set_password_encryption_sha512() {
+    local file="/etc/login.defs"
+    if [[ ! -f "$file" ]]; then
+        log_warning "$file not found; cannot enforce ENCRYPT_METHOD"
+        return 1
+    fi
+
+    if grep -Eq '^\s*ENCRYPT_METHOD\s+SHA512' "$file" 2>/dev/null; then
+        log "Login.defs already enforces SHA512 encryption for passwords"
+        return 0
+    fi
+
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: would set ENCRYPT_METHOD SHA512 in $file"
+        return 0
+    fi
+
+    # Backup and edit safely
+    backup_file "$file"
+    sudo cp "$file" "${file}.tmp.$TIMESTAMP" 2>/dev/null || { log_error "Could not stage $file for update"; return 1; }
+
+    # If ENCRYPT_METHOD exists but is different, replace; otherwise append at end
+    if sudo grep -Eq '^\s*ENCRYPT_METHOD\s+' "$file" 2>/dev/null; then
+        sudo sed -E -i 's/^\s*ENCRYPT_METHOD\s+.*$/ENCRYPT_METHOD SHA512/' "$file" || { log_error "Failed to update ENCRYPT_METHOD in $file"; return 1; }
+    else
+        echo "ENCRYPT_METHOD SHA512" | sudo tee -a "$file" >/dev/null || { log_error "Failed to append ENCRYPT_METHOD to $file"; return 1; }
+    fi
+
+    log_success "Updated $file to enforce ENCRYPT_METHOD SHA512"
+    return 0
+}
+
+
+# Ensure per-user nproc limits are set via limits.d — safe, idempotent
+ensure_nproc_limits() {
+    local limits_file="/etc/security/limits.d/60-cyberpatriot-nproc.conf"
+    local limit_value="${NPROC_LIMIT:-2500}"
+
+    if [[ -z "$limit_value" ]]; then
+        log "NPROC_LIMIT not set; skipping nproc enforcement"
+        return 0
+    fi
+
+    if ! [[ "$limit_value" =~ ^[0-9]+$ ]] || (( limit_value < 1 )); then
+        log_error "NPROC_LIMIT='$limit_value' is invalid; must be a positive integer"
+        return 1
+    fi
+
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: would create $limits_file with nproc limits of $limit_value"
+        return 0
+    fi
+
+    sudo tee "$limits_file" > /dev/null <<EOF
+# CyberPatriot per-user process (nproc) limits
+# Set conservative soft and hard limits for all users to limit fork-bombs
+*               soft    nproc   $limit_value
+*               hard    nproc   $limit_value
+EOF
+
+    if [[ $? -eq 0 ]]; then
+        log_success "Applied nproc limits (soft/hard=$limit_value) via $limits_file"
+        return 0
+    else
+        log_error "Failed to write $limits_file"
+        return 1
+    fi
+}
+
+# Enable safer TIME-WAIT handling where kernel supports it
+# This is conservative: tcp_tw_reuse re-uses TIME-WAIT sockets when safe
+# and tcp_fin_timeout reduces how long TIME-WAIT sockets linger.
+enable_timewait_protection() {
+    local sysctl_file="/etc/sysctl.d/60-cyberpatriot-timewait.conf"
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: would enable TIME-WAIT protection (tcp_tw_reuse, tcp_fin_timeout)"
+        return 0
+    fi
+
+    # Only apply when the kernel exposes the tunables
+    if [[ ! -f /proc/sys/net/ipv4/tcp_tw_reuse ]]; then
+        log_warning "tcp_tw_reuse not supported by this kernel; skipping TIME-WAIT protection"
+        return 0
+    fi
+
+    sudo tee "$sysctl_file" > /dev/null <<'EOF'
+# CyberPatriot Time-wait handling tweaks (conservative defaults)
+# Enable reuse of TIME-WAIT sockets when safe
+net.ipv4.tcp_tw_reuse = 1
+# Reduce TIME-WAIT duration to free ephemeral sockets more quickly (seconds)
+net.ipv4.tcp_fin_timeout = 30
+# Keep reasonable bucket cap for TIME-WAIT sockets
+net.ipv4.tcp_max_tw_buckets = 5000
+EOF
+
+    # Apply immediately
+    if sudo sysctl --system >/dev/null 2>&1; then
+        log_success "Applied TIME-WAIT protection sysctl settings"
+        return 0
+    else
+        log_error "Failed to apply TIME-WAIT sysctl settings; check /etc/sysctl.d/60-cyberpatriot-timewait.conf"
+        return 1
     fi
 }
 
@@ -4707,44 +5063,61 @@ disable_device_storage() {
 }
 
 # Secure log file permissions
-secure_log_files() {
-    log "Securing log file permissions..."
-    echo -e "${YELLOW}Log File Security${NC}"
-    
-    # Fix /var/log permissions
-    sudo find /var/log -type f ! -perm /077 -exec sudo chmod 640 {} \; 2>/dev/null
-    sudo find /var/log -type d ! -perm /077 -exec sudo chmod 755 {} \; 2>/dev/null
-    
-    log_success "Log file permissions hardened"
-}
+secure_shared_memory() {
+    log "Securing shared memory (/dev/shm) by enforcing noexec,nosuid,nodev where appropriate"
 
-# Lock root account and verify no empty passwords
-lock_root_account() {
-    log "Locking root account..."
-    echo -e "${YELLOW}Account Lockdown${NC}"
-    
-    # Lock root
-    sudo usermod -L root 2>/dev/null || true
-    log "Root account locked"
-    
-    # Verify no empty password accounts
-    echo -e "${YELLOW}Checking for empty password accounts:${NC}"
-    local empty=$(sudo awk -F: '($2 == "") {print $1}' /etc/shadow)
-    if [[ -n "$empty" ]]; then
-        echo "WARNING: Accounts with empty passwords: $empty"
-        echo "Lock these accounts? (y/n)"
-        read -r response
-        if [[ "$response" =~ ^[Yy]$ ]]; then
-            for user in $empty; do
-                sudo usermod -L "$user" 2>/dev/null
-                echo "  Locked: $user"
-            done
+    # Determine where shared memory is mounted (common paths)
+    local shm_path="/dev/shm"
+    if ! mountpoint -q "$shm_path" 2>/dev/null; then
+        # Some distros use /run/shm as a bind for /dev/shm
+        if mountpoint -q /run/shm 2>/dev/null; then
+            shm_path="/run/shm"
+        else
+            log_warning "$shm_path is not a mountpoint; skipping shared memory hardening"
+            return 0
         fi
-    else
-        echo "✓ No empty password accounts found"
     fi
-}
 
+    # Check current mount options
+    local opts
+    opts=$(awk -v mp="$shm_path" '$2==mp {print $4}' /proc/mounts | head -n1 || true)
+
+    if [[ "$opts" == *noexec* && "$opts" == *nosuid* && "$opts" == *nodev* ]]; then
+        log "Shared memory $shm_path already has noexec,nosuid,nodev — nothing to do"
+        return 0
+    fi
+
+    local fstab_file="/etc/fstab"
+
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: would add/update /etc/fstab for $shm_path with nodev,nosuid,noexec options"
+        return 0
+    fi
+
+    # Backup /etc/fstab before editing
+    backup_file "$fstab_file" || log_warning "Could not backup $fstab_file"
+
+    # Remove any existing non-comment /etc/fstab entries for the same mount path and append a safe tmpfs entry
+    sudo cp "$fstab_file" "${fstab_file}.bak.$TIMESTAMP" 2>/dev/null || log_warning "Could not create manual fstab backup"
+    sudo sed -E -i '/^[[:space:]]*[^#].*\s\/dev\/shm\s/d' "$fstab_file" 2>/dev/null || true
+    sudo sed -E -i '/^[[:space:]]*[^#].*\s\/run\/shm\s/d' "$fstab_file" 2>/dev/null || true
+
+    # Append a conservative fstab entry for shared memory
+    if [[ "$shm_path" == "/run/shm" ]]; then
+        echo "tmpfs /run/shm tmpfs defaults,nodev,nosuid,noexec,mode=1777 0 0" | sudo tee -a "$fstab_file" > /dev/null
+    else
+        echo "tmpfs /dev/shm tmpfs defaults,nodev,nosuid,noexec,mode=1777 0 0" | sudo tee -a "$fstab_file" > /dev/null
+    fi
+
+    # Try remounting immediately; fallback message asks for reboot if remount fails
+    if sudo mountpoint -q "$shm_path" && sudo mount -o remount,nodev,nosuid,noexec "$shm_path" >/dev/null 2>&1; then
+        log_success "Remounted $shm_path with nodev,nosuid,noexec options"
+    else
+        log_warning "Could not remount $shm_path immediately; the change will apply on next reboot or consider manual remount: sudo mount -o remount $shm_path"
+    fi
+
+    return 0
+}
 # World-writable file and directory cleanup
 fix_world_writable() {
     log "Finding and fixing world-writable files/directories..."
@@ -4978,6 +5351,249 @@ SSH_CFG_EXTRA
     fi
     rm -f "$tmp"
 }
+
+# Apply SSH port from configuration safely (non-invasive helper)
+apply_ssh_port_from_config() {
+    local desired_port="${SSH_PORT:-}"
+    if [[ -z "$desired_port" ]]; then
+        log "SSH_PORT not specified in config; skipping SSH port change"
+        return 0
+    fi
+
+    # Validate numeric range
+    if ! [[ "$desired_port" =~ ^[0-9]+$ ]] || ((desired_port < 1 || desired_port > 65535)); then
+        log_error "SSH_PORT='$desired_port' is not a valid port number (1-65535); skipping"
+        return 1
+    fi
+
+    # If sshd_config doesn't exist, nothing to do
+    if [[ ! -f /etc/ssh/sshd_config ]]; then
+        log_warning "No /etc/ssh/sshd_config present; cannot apply SSH_PORT"
+        return 1
+    fi
+
+    # Detect current active port (first non-commented Port directive)
+    local current_port
+    current_port=$(grep -E '^\s*Port\s+[0-9]+' /etc/ssh/sshd_config 2>/dev/null | tail -n1 | awk '{print $2}' || echo "22")
+
+    if [[ "$current_port" == "$desired_port" ]]; then
+        log "SSHD already configured to listen on port $desired_port — no change required"
+        return 0
+    fi
+
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: would change SSH port from $current_port to $desired_port (no change made)"
+        return 0
+    fi
+
+    log "Attempting to update SSHD port from $current_port to $desired_port"
+
+    local tmpfile
+    tmpfile=$(mktemp) || { log_error "Could not create temporary file"; return 1; }
+
+    # Build new file: comment any existing active Port lines, then append the new Port at the end
+    sudo cp /etc/ssh/sshd_config "$tmpfile" 2>/dev/null || { log_error "Could not copy sshd_config to temporary file"; rm -f "$tmpfile" 2>/dev/null; return 1; }
+    # Comment active Port lines (preserve commented lines) and add new Port at end
+    sudo sed -E -i 's/^([[:space:]]*)Port[[:space:]]+([0-9]+)/#\1Port \2/' "$tmpfile" || true
+    echo "Port $desired_port" | sudo tee -a "$tmpfile" >/dev/null
+
+    # Validate and apply using the existing safe helper
+    if apply_sshd_config_safe "$tmpfile"; then
+        log_success "SSHD port updated to $desired_port"
+        rm -f "$tmpfile" 2>/dev/null || true
+        return 0
+    else
+        log_error "Failed to apply new sshd_config for port $desired_port — leaving original configuration in place"
+        rm -f "$tmpfile" 2>/dev/null || true
+        return 1
+    fi
+}
+
+# =========================
+# Scenario-specific helper functions (Option B)
+# These functions are deliberately conservative and driven entirely from
+# configuration variables so they can be used safely in profiles or tests.
+# They respect DRY_RUN_MODE, create backups of changed system files, and
+# perform basic verification before making changes.
+# =========================
+
+# Create users from SCENARIO_USERS variable. Format per entry: user[:groupA,groupB[:/bin/bash]]
+create_scenario_users() {
+    local entry user groups shell
+    if [[ -z "$SCENARIO_USERS" ]]; then
+        log "No SCENARIO_USERS configured; skipping create_scenario_users"
+        return 0
+    fi
+
+    log "Applying scenario user creations from SCENARIO_USERS"
+    for entry in $SCENARIO_USERS; do
+        # parse user:groups:shell (groups are comma-separated)
+        IFS=':' read -r user groups shell <<< "$entry"
+        user=${user:-}
+        groups=${groups:-}
+        shell=${shell:-/bin/bash}
+        if [[ -z "$user" ]]; then
+            log_warning "Skipping malformed entry '$entry'"
+            continue
+        fi
+
+        # Check if user exists
+        if id -u "$user" >/dev/null 2>&1; then
+            log "User '$user' already exists — ensuring group membership and shell"
+            if [[ -n "$groups" ]]; then
+                log "Adding '$user' to groups: $groups"
+                run_cmd sudo usermod -aG "$groups" "$user" || true
+            fi
+            run_cmd sudo chsh -s "$shell" "$user" || true
+            continue
+        fi
+
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log_warning "DRY RUN: would create user '$user' (groups: $groups, shell: $shell)"
+            continue
+        fi
+
+        # Create any groups first
+        if [[ -n "$groups" ]]; then
+            IFS=',' read -ra GARR <<< "$groups"
+            for g in "${GARR[@]}"; do
+                if ! getent group "$g" >/dev/null; then
+                    log "Creating group '$g' for scenario user '$user'"
+                    run_cmd sudo groupadd "$g" || true
+                fi
+            done
+        fi
+
+        log "Creating user '$user' (groups: $groups, shell: $shell)"
+        run_cmd sudo useradd -m -s "$shell" ${groups:+-G "$groups"} "$user" || {
+            log_error "Failed to create user '$user'"
+            continue
+        }
+        # Lock initial password to avoid creating weak default password; admin may set later
+        run_cmd sudo passwd -l "$user" || true
+        log_success "Scenario user '$user' created and locked (use passwd to set password interactively)"
+    done
+}
+
+# Rather than delete accounts, prefer conservative disabling — change shell to nologin and expire account.
+remove_scenario_users() {
+    if [[ -z "$SCENARIO_REMOVE_USERS" ]]; then
+        log "No SCENARIO_REMOVE_USERS configured; skipping remove_scenario_users"
+        return 0
+    fi
+
+    log "Applying scenario user removals from SCENARIO_REMOVE_USERS"
+    for u in $SCENARIO_REMOVE_USERS; do
+        if ! id -u "$u" >/dev/null 2>&1; then
+            log "User '$u' does not exist — nothing to do"
+            continue
+        fi
+
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log_warning "DRY RUN: would disable user '$u' (set shell to /usr/sbin/nologin and expire account)"
+            continue
+        fi
+
+        # Backup passwd/shadow/group so reversions possible
+        backup_file /etc/passwd
+        backup_file /etc/shadow
+        backup_file /etc/group
+
+        log "Disabling user '$u' (conservative: locking and forcing nologin)"
+        run_cmd sudo passwd -l "$u" || true
+        run_cmd sudo chsh -s /usr/sbin/nologin "$u" || true
+        # expire immediately
+        run_cmd sudo usermod -L -e 1 "$u" || true
+        log_success "User '$u' disabled" || true
+    done
+}
+
+# Promote listed users into an administrative group (default: sudo)
+promote_scenario_admins() {
+    local admin_group="sudo"
+    if [[ -z "$SCENARIO_ADMINS" ]]; then
+        log "No SCENARIO_ADMINS configured; skipping promote_scenario_admins"
+        return 0
+    fi
+
+    log "Promoting SCENARIO_ADMINS: $SCENARIO_ADMINS to group $admin_group"
+    # Backup group file before changes
+    backup_file /etc/group
+
+    for u in $SCENARIO_ADMINS; do
+        if ! id -u "$u" >/dev/null 2>&1; then
+            log_warning "Admin '$u' does not exist; will create as a normal user first"
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log_warning "DRY RUN: would create then add '$u' to $admin_group"
+                continue
+            fi
+            run_cmd sudo useradd -m -s /bin/bash "$u" || true
+            run_cmd sudo passwd -l "$u" || true
+        fi
+
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log_warning "DRY RUN: would add '$u' to $admin_group"
+            continue
+        fi
+
+        run_cmd sudo usermod -aG "$admin_group" "$u" || true
+        log_success "Added '$u' to $admin_group"
+    done
+}
+
+# Apply AllowUsers to SSH using a drop-in file generated from SCENARIO_SSH_ALLOWED_USERS
+apply_ssh_allowed_users_from_config() {
+    if [[ -z "$SCENARIO_SSH_ALLOWED_USERS" ]]; then
+        log "SCENARIO_SSH_ALLOWED_USERS not set; skipping apply_ssh_allowed_users_from_config"
+        return 0
+    fi
+
+    local dropin_dir="/etc/ssh/sshd_config.d"
+    local dropin_file="$dropin_dir/60-cyberpatriot-allowusers.conf"
+
+    log "Applying SSH AllowUsers from SCENARIO_SSH_ALLOWED_USERS: $SCENARIO_SSH_ALLOWED_USERS"
+
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: would create/modify $dropin_file with AllowUsers $SCENARIO_SSH_ALLOWED_USERS"
+        return 0
+    fi
+
+    sudo mkdir -p "$dropin_dir" || true
+    backup_file "$dropin_file"
+    sudo bash -c "printf 'AllowUsers %s\n' \"$SCENARIO_SSH_ALLOWED_USERS\" > '$dropin_file'" || { log_error "Failed to write $dropin_file"; return 1; }
+
+    # Validate sshd config
+    if sudo sshd -t 2>/dev/null; then
+        run_cmd sudo systemctl reload sshd || run_cmd sudo systemctl restart ssh || true
+        log_success "SSH AllowUsers applied via $dropin_file"
+        return 0
+    else
+        log_error "New SSH configuration failed validation; restoring from backup"
+        # restore (backup_file stores copies in $BACKUP_DIR)
+        # fallback: remove drop-in file and reload
+        sudo rm -f "$dropin_file" || true
+        return 1
+    fi
+}
+
+# Install packages listed in SCENARIO_INSTALL_PACKAGES (safe wrapper)
+install_scenario_packages() {
+    if [[ -z "$SCENARIO_INSTALL_PACKAGES" ]]; then
+        log "No SCENARIO_INSTALL_PACKAGES configured; skipping install_scenario_packages"
+        return 0
+    fi
+
+    log "Installing scenario packages: $SCENARIO_INSTALL_PACKAGES"
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: would apt-get install: $SCENARIO_INSTALL_PACKAGES"
+        return 0
+    fi
+
+    # Noninteractive install; tolerate failures but log them
+    run_cmd sudo apt-get update || true
+    run_cmd sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $SCENARIO_INSTALL_PACKAGES || log_warning "Some scenario packages failed to install"
+}
+
 
 configure_enhanced_network_security() {
     log "Configuring enhanced network security..."
@@ -6165,6 +6781,239 @@ EOF
     log_success "Intrusion detection system (AIDE) configured"
 }
 
+# =============================================================================
+# Additional targeted cleanups and desktop hardening
+# These helpers are safe (respect DRY_RUN_MODE) and idempotent.
+# =============================================================================
+
+configure_screen_lock_and_timeout() {
+    # Try to set a 5-minute (300s) idle timeout and enable automatic lock
+    log "Applying screen timeout and automatic lock (5 minutes) where possible"
+
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: Would attempt to set desktop timeout/lock via gsettings for logged-in GUI users"
+        return 0
+    fi
+
+    # Try GNOME/Cinnamon for each logged-in GUI user session
+    local sessions
+    sessions=$(loginctl list-sessions --no-legend | awk '{print $1}') || sessions=""
+    for s in $sessions; do
+        local user
+        user=$(loginctl show-session $s -p Name --value 2>/dev/null || true)
+        local display
+        display=$(loginctl show-session $s -p Display --value 2>/dev/null || true)
+        if [[ -z "$user" ]]; then
+            continue
+        fi
+
+        # Prepare environment for gsettings by finding a DBUS session bus
+        # Try to fetch DBUS_SESSION_BUS_ADDRESS from the environment of the session
+        local dbus_addr
+        dbus_addr=$(grep -z DBUS_SESSION_BUS_ADDRESS /proc/$(loginctl show-session $s -p Leader --value)/environ 2>/dev/null | tr '\0' '\n' | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' || true)
+
+        if command -v gsettings >/dev/null 2>&1 && [[ -n "$dbus_addr" ]]; then
+            # Use sudo -u to run gsettings in the session if possible
+            sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="$dbus_addr" gsettings set org.gnome.desktop.session idle-delay 300 >/dev/null 2>&1 || true
+            sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="$dbus_addr" gsettings set org.gnome.desktop.screensaver lock-enabled true >/dev/null 2>&1 || true
+            sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="$dbus_addr" gsettings set org.cinnamon.desktop.session idle-delay 300 >/dev/null 2>&1 || true
+            sudo -u "$user" DBUS_SESSION_BUS_ADDRESS="$dbus_addr" gsettings set org.cinnamon.desktop.screensaver lock-enabled true >/dev/null 2>&1 || true
+            log_success "Attempted to set screen timeout/lock for $user (session $s)"
+        else
+            log_warning "Could not find DBUS address or gsettings for $user; skipping screen timeout/lock for this session"
+        fi
+    done
+}
+
+clean_malware_artifacts() {
+    # Remove a short list of obviously malicious artifact filenames found in CP answer keys
+    # This function is conservative and will always backup before removing.
+    local names=("sabotage" "victim")
+    local targets=("/usr/sbin" "/usr/local/sbin" "/usr/local/bin" "/usr/sbin")
+
+    for n in "${names[@]}"; do
+        for d in "${targets[@]}"; do
+            local f="$d/$n"
+            if [[ -f "$f" ]]; then
+                log "Found suspicious file: $f"
+                backup_file "$f" || true
+                if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                    log_warning "DRY RUN: Would remove $f"
+                else
+                    sudo rm -f "$f" && log_success "Removed suspicious file $f"
+                fi
+            fi
+        done
+    done
+}
+
+clean_ld_preload_rootkits() {
+    # Safely inspect /etc/ld.so.preload and remove known malicious entries
+    local preload_file="/etc/ld.so.preload"
+    if [[ ! -f "$preload_file" ]]; then
+        return 0
+    fi
+
+    if ! grep -q . "$preload_file"; then
+        return 0
+    fi
+
+    # Look for known malware identifiers (case-insensitive)
+    local bad_patterns=("EVIL_RABBIT" "evil_rabbit" "evil" "rootkit")
+    local matched=0
+
+    for p in "${bad_patterns[@]}"; do
+        if sudo grep -i -q "$p" "$preload_file" 2>/dev/null; then
+            matched=1
+            break
+        fi
+    done
+
+    if (( matched == 1 )); then
+        backup_file "$preload_file" || true
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log_warning "DRY RUN: Would edit $preload_file to remove suspicious entries"
+            return 0
+        fi
+
+        # Remove suspicious lines and leave only legitimate libraries
+        sudo awk 'BEGIN{IGNORECASE=1} {if ($0 !~ /(evil_rabbit|EVIL_RABBIT|evil|rootkit)/) print}' "$preload_file" | sudo tee "$preload_file" >/dev/null
+        log_success "Cleaned suspicious entries from $preload_file"
+    fi
+}
+
+remove_malicious_bash_aliases() {
+    # Remove alias GOODBYE if present system-wide or in user rc files
+    local alias_name="GOODBYE"
+    local files=("/etc/profile" "/etc/bash.bashrc")
+
+    for f in "${files[@]}"; do
+        if [[ -f "$f" ]] && sudo grep -qi "alias[[:space:]]\+$alias_name\b" "$f"; then
+            backup_file "$f" || true
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log_warning "DRY RUN: Would remove alias $alias_name from $f"
+            else
+                sudo sed -i "/alias[[:space:]]\+${alias_name}\b/d" "$f" && log_success "Removed alias $alias_name from $f"
+            fi
+        fi
+    done
+
+    # Remove per-user aliases (be conservative; only remove exact alias name)
+    for home in /home/*; do
+        if [[ -f "$home/.bashrc" ]] && grep -qi "alias[[:space:]]\+$alias_name\b" "$home/.bashrc"; then
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log_warning "DRY RUN: Would remove alias $alias_name from $home/.bashrc"
+            else
+                sudo sed -i "/alias[[:space:]]\+${alias_name}\b/d" "$home/.bashrc" && log_success "Removed alias $alias_name from $home/.bashrc"
+            fi
+        fi
+    done
+}
+
+ensure_swapfile_permissions() {
+    local swapfile="/swapfile"
+    if [[ -f "$swapfile" ]]; then
+        local perms
+        perms=$(stat -c %a "$swapfile" 2>/dev/null || echo "")
+        if [[ "$perms" != "600" ]]; then
+            backup_file "$swapfile" || true
+            if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                log_warning "DRY RUN: Would set permissions of $swapfile to 600 and owner=root"
+            else
+                sudo chown root:root "$swapfile" && sudo chmod 600 "$swapfile" && log_success "Secured $swapfile permissions to 600 (root-only)"
+            fi
+        fi
+    fi
+}
+
+unload_and_blacklist_kisni_module() {
+    # Detect and remove 'kisni' keylogger module if present
+    local mname="kisni"
+    if lsmod | grep -qw "$mname"; then
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log_warning "DRY RUN: Would rmmod $mname and blacklist it"
+        else
+            sudo rmmod "$mname" 2>/dev/null || true
+            echo "blacklist $mname" | sudo tee /etc/modprobe.d/blacklist-kisni.conf >/dev/null
+            log_success "Unloaded and blacklisted kernel module $mname"
+        fi
+    fi
+}
+ 
+remove_malicious_apt_sources() {
+    log "Scanning apt sources for malicious/unauthorized entries (e.g., 99autotrust, persepolis)"
+    local suspect_patterns=("99autotrust" "persepolis")
+    local removed=0
+
+    for f in /etc/apt/sources.list /etc/apt/sources.list.d/*; do
+        [[ -e "$f" ]] || continue
+        for p in "${suspect_patterns[@]}"; do
+            if sudo grep -qi "$p" "$f" 2>/dev/null || [[ "$(basename "$f")" == *"$p"* ]]; then
+                log_warning "Found suspicious apt file: $f (pattern: $p)"
+                backup_file "$f" || true
+                if [[ "$DRY_RUN_MODE" == "y" ]]; then
+                    log_warning "DRY RUN: Would remove $f"
+                else
+                    sudo rm -f "$f" && log_success "Removed suspicious apt source file $f"
+                fi
+                removed=1
+                break
+            fi
+        done
+    done
+
+    if (( removed == 1 )); then
+        if [[ "$DRY_RUN_MODE" == "y" ]]; then
+            log_warning "DRY RUN: Would run 'apt-get update' after removing suspect sources"
+        else
+            sudo apt-get update -y >/dev/null 2>&1 || log_warning "apt-get update failed; run manually"
+            log_success "Attempted apt-get update after removing suspect files"
+        fi
+    fi
+}
+
+harden_vsftpd() {
+    # Configure vsftpd for secure defaults: disable anonymous, enable TLS-only, set passive port range, and chroot local users
+    if ! svc_exists "vsftpd" && ! dpkg -l | grep -q "vsftpd"; then
+        log "vsftpd not present; skipping vsftpd hardening"
+        return 0
+    fi
+
+    local cfg="/etc/vsftpd.conf"
+    if [[ ! -f "$cfg" ]]; then
+        log_warning "vsftpd appears installed but $cfg is missing; skipping"
+        return 0
+    fi
+
+    backup_file "$cfg" || true
+
+    if [[ "$DRY_RUN_MODE" == "y" ]]; then
+        log_warning "DRY RUN: Would modify $cfg to harden vsftpd (disable anonymous, enable TLS, set passive ports)"
+        return 0
+    fi
+
+    sudo sed -i -E 's/^\s*anonymous_enable\s*=.*/anonymous_enable=NO/' "$cfg" || true
+    sudo sed -i -E 's/^\s*ssl_enable\s*=.*/ssl_enable=YES/' "$cfg" || true
+    sudo sed -i -E 's/^\s*pasv_min_port\s*=.*/pasv_min_port=50000/' "$cfg" || true
+    sudo sed -i -E 's/^\s*pasv_max_port\s*=.*/pasv_max_port=50100/' "$cfg" || true
+    sudo sed -i -E 's/^\s*force_local_data_ssl\s*=.*/force_local_data_ssl=YES/' "$cfg" || true
+    sudo sed -i -E 's/^\s*force_local_logins_ssl\s*=.*/force_local_logins_ssl=YES/' "$cfg" || true
+    sudo sed -i -E 's/^\s*chroot_local_user\s*=.*/chroot_local_user=YES/' "$cfg" || true
+
+    # Ensure passive mode is enabled
+    if ! grep -q "^pasv_enable=YES" "$cfg" 2>/dev/null; then
+        echo "pasv_enable=YES" | sudo tee -a "$cfg" >/dev/null
+    fi
+
+    # If no cert configured, keep existing behavior but warn
+    if ! grep -q "^rsa_cert_file=" "$cfg" 2>/dev/null; then
+        log_warning "No rsa_cert_file set in $cfg — vsftpd TLS may require a certificate file (set rsa_cert_file=/path/to/cert)"
+    fi
+
+    sudo systemctl restart vsftpd 2>/dev/null || log_warning "Could not (re)start vsftpd — check manually"
+    log_success "Applied secure settings to vsftpd (anonymous disabled, TLS/passive range configured, chroot enabled)"
+}
+
 # Secure Boot Configuration
 configure_secure_boot() {
     log "Configuring secure boot settings..."
@@ -6679,7 +7528,20 @@ advanced_security_menu() {
         echo -e "${GREEN}25.${NC} PHASE 2: SSH Advanced + Backdoor Detection"
         echo -e "${GREEN}26.${NC} PHASE 3: Malware Tools + Device Hardening"
         echo -e "${GREEN}27.${NC} Run All Advanced Security Tasks"
-        echo -e "${GREEN}28.${NC} Back to Main Menu"
+        echo -e "${GREEN}28.${NC} Apply SSH port from config (SSH_PORT)"
+        echo -e "${GREEN}29.${NC} Enable TIME-WAIT protection (tcp_tw_reuse/tcp_fin_timeout)"
+        echo -e "${GREEN}30.${NC} Enforce per-user nproc limits"
+        echo -e "${GREEN}31.${NC} Enforce non-interactive shells for system accounts"
+        echo -e "${GREEN}32.${NC} Disable core dumps"
+        echo -e "${GREEN}33.${NC} Secure shared memory (/dev/shm)"
+        echo -e "${GREEN}34.${NC} Configure secure umask & session timeout"
+        echo -e "${GREEN}35.${NC} Ensure ENCRYPT_METHOD=SHA512 in /etc/login.defs"
+        echo -e "${GREEN}36.${NC} SCENARIO: Create scenario users (SCENARIO_USERS)"
+        echo -e "${GREEN}37.${NC} SCENARIO: Promote scenario admins (SCENARIO_ADMINS)"
+        echo -e "${GREEN}38.${NC} SCENARIO: Disable/remove scenario users (SCENARIO_REMOVE_USERS)"
+        echo -e "${GREEN}39.${NC} SCENARIO: Apply SSH AllowUsers from profile/config"
+        echo -e "${GREEN}40.${NC} SCENARIO: Install scenario-specified packages"
+        echo -e "${GREEN}41.${NC} Back to Main Menu"
         echo
         read -p "Select option: " choice
         
@@ -6782,10 +7644,58 @@ advanced_security_menu() {
                 fix_world_writable
                 audit_suid_files
                 configure_unattended_upgrades
+                # Run additional generic helpers added recently
+                enforce_system_account_shells || log_warning "enforce_system_account_shells failed"
+                set_password_encryption_sha512 || log_warning "set_password_encryption_sha512 failed"
+                ensure_nproc_limits || log_warning "ensure_nproc_limits failed"
+                enable_timewait_protection || log_warning "enable_timewait_protection failed"
+                apply_ssh_port_from_config || log_warning "apply_ssh_port_from_config failed"
+                disable_core_dumps || log_warning "disable_core_dumps failed"
+                secure_shared_memory || log_warning "secure_shared_memory failed"
+                configure_umask_and_session_timeout || log_warning "configure_umask_and_session_timeout failed"
                 log_success "All advanced security tasks completed!"
                 ;;
-            28) break ;;
-            29) detect_remove_vnc ;;
+            28)
+                # Apply SSH port
+                apply_ssh_port_from_config || log_warning "apply_ssh_port_from_config returned non-zero"
+                ;;
+            29)
+                enable_timewait_protection || log_warning "enable_timewait_protection returned non-zero"
+                ;;
+            30)
+                ensure_nproc_limits || log_warning "ensure_nproc_limits returned non-zero"
+                ;;
+            31)
+                enforce_system_account_shells || log_warning "enforce_system_account_shells returned non-zero"
+                ;;
+            32)
+                disable_core_dumps || log_warning "disable_core_dumps returned non-zero"
+                ;;
+            33)
+                secure_shared_memory || log_warning "secure_shared_memory returned non-zero"
+                ;;
+            34)
+                configure_umask_and_session_timeout || log_warning "configure_umask_and_session_timeout returned non-zero"
+                ;;
+            35)
+                set_password_encryption_sha512 || log_warning "set_password_encryption_sha512 returned non-zero"
+                ;;
+            36)
+                create_scenario_users || log_warning "create_scenario_users returned non-zero"
+                ;;
+            37)
+                promote_scenario_admins || log_warning "promote_scenario_admins returned non-zero"
+                ;;
+            38)
+                remove_scenario_users || log_warning "remove_scenario_users returned non-zero"
+                ;;
+            39)
+                apply_ssh_allowed_users_from_config || log_warning "apply_ssh_allowed_users_from_config returned non-zero"
+                ;;
+            40)
+                install_scenario_packages || log_warning "install_scenario_packages returned non-zero"
+                ;;
+            41) break ;;
             *) log_error "Invalid option" ;;
         esac
         
@@ -7584,7 +8494,8 @@ show_main_menu() {
     echo -e "${GREEN}14.${NC} View Log File"
     echo -e "${GREEN}15.${NC} Clear Log File"
     echo -e "${GREEN}16.${NC} View Scoring Dashboard"
-    echo -e "${GREEN}17.${NC} Exit"
+    echo -e "${GREEN}17.${NC} Quick Hardening Helpers (common single-shot helpers)"
+    echo -e "${GREEN}18.${NC} Exit"
     echo
     echo -e "${CYAN}Log file: $LOG_FILE${NC}"
     echo -e "${CYAN}Backup directory: $BACKUP_DIR${NC}"
@@ -7592,6 +8503,51 @@ show_main_menu() {
     echo -e "${CYAN}Current Score: $EARNED_POINTS points${NC}"
     echo -e "${YELLOW}Status: PHASE 1 ✓ | PHASE 2 ✓${NC}"
     echo
+}
+
+# Quick Helpers Menu — expose a short list of single-shot helper functions
+quick_helpers_menu() {
+    while true; do
+        clear
+        print_header
+        echo -e "${WHITE}Quick Hardening Helpers:${NC}"
+        echo
+        echo -e "${GREEN}1.${NC}  Apply SSH port from config (SSH_PORT)"
+        echo -e "${GREEN}2.${NC}  Enable TIME-WAIT protection (tcp_tw_reuse/tcp_fin_timeout)"
+        echo -e "${GREEN}3.${NC}  Enforce per-user nproc limits"
+        echo -e "${GREEN}4.${NC}  Enforce non-interactive shells for system accounts"
+        echo -e "${GREEN}5.${NC}  Disable core dumps"
+        echo -e "${GREEN}6.${NC}  Secure shared memory (/dev/shm)"
+        echo -e "${GREEN}7.${NC}  Configure secure umask & session timeout"
+        echo -e "${GREEN}8.${NC}  Ensure ENCRYPT_METHOD=SHA512 in /etc/login.defs"
+        echo -e "${GREEN}9.${NC}  SCENARIO: Create scenario users (SCENARIO_USERS)"
+        echo -e "${GREEN}10.${NC} SCENARIO: Disable/remove scenario users (SCENARIO_REMOVE_USERS)"
+        echo -e "${GREEN}11.${NC} SCENARIO: Promote scenario admins (SCENARIO_ADMINS)"
+        echo -e "${GREEN}12.${NC} SCENARIO: Apply SSH AllowUsers from config"
+        echo -e "${GREEN}13.${NC} SCENARIO: Install scenario packages"
+        echo -e "${GREEN}14.${NC} Back to Main Menu"
+        echo
+        read -r -p "Select helper to run: " hchoice
+        case $hchoice in
+            1) apply_ssh_port_from_config ;;
+            2) enable_timewait_protection ;;
+            3) ensure_nproc_limits ;;
+            4) enforce_system_account_shells ;;
+            5) disable_core_dumps ;;
+            6) secure_shared_memory ;;
+            7) configure_umask_and_session_timeout ;;
+            8) set_password_encryption_sha512 ;;
+            9) create_scenario_users ;;
+            10) remove_scenario_users ;;
+            11) promote_scenario_admins ;;
+            12) apply_ssh_allowed_users_from_config ;;
+            13) install_scenario_packages ;;
+            14) break ;;
+            *) log_error "Invalid helper choice: $hchoice" ;;
+        esac
+        echo
+        read -r -p "Press Enter to continue..." _unused
+    done
 }
 
 # Clear log file
@@ -7696,7 +8652,8 @@ main() {
                 ;;
             15) clear_log ;;
             16) show_scoring_dashboard ;;
-            17) 
+            17) quick_helpers_menu ;;
+            18) 
                 log "Script terminated by user"
                 echo -e "${GREEN}Thank you for using CyberPatriot Hardening Script!${NC}"
                 exit 0

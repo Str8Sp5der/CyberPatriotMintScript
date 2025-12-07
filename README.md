@@ -80,6 +80,19 @@ Contributions are welcome. Suggested best practices:
 
 If you're adding checks or hardening logic, prefer a non-destructive default (DRY_RUN) and add a verification test in `test_apt_dryrun.sh` or new test scripts under the repo.
 
+### Enabling local git pre-commit hooks
+
+This repo includes a convenience pre-commit hook in `.githooks/pre-commit` (it runs `scripts/validate_script.sh` on staged `.sh` files and will call `shellcheck`/`shfmt` if available).
+
+To enable hooks for your local clone run:
+
+```bash
+git config core.hooksPath .githooks
+chmod +x .githooks/pre-commit
+```
+
+Now staged shell scripts will be validated before commit.
+
 ---
 
 ## Safety & recommendations
